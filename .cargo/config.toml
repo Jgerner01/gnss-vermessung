@@ -1,0 +1,8 @@
+# Zweck:    Build-Ausgabe außerhalb des synchronisierten Projektordners; VC++-Laufzeit statisch einbinden
+# Hardware: Windows-PC
+# Autor:    Johann Gerner
+[build]
+target-dir = "C:/rust-target/gnss-vermessung"
+
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

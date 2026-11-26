@@ -1,0 +1,29 @@
+[package]
+name = "gnss-vermessung"
+version = "0.3.0"
+authors = ["Johann Gerner"]
+description = "RTK-Vermessung mit simpleRTK2B (ZED-F9P) und SAPOS HEPS"
+repository = "https://github.com/Jgerner01/gnss-vermessung"
+default-run = "gnss-vermessung"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.105"
+base64 = "0.23.1"
+chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
+clap = { version = "4.6.10", features = ["derive", "env"] }
+eframe = "0.37"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+keyring = { version = "3", features = ["windows-native"] }
+rfd = "0.17.2"
+rpassword = "7.5.5"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serialport = { version = "4.10.1", default-features = false }
+sha2 = "0.11"
+toml = "1.2.3"
+ureq = "3"
+zip = { version = "9", default-features = false, features = ["deflate"] }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
