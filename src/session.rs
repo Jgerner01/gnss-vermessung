@@ -1,11 +1,11 @@
 //! Runtime: serial reader thread (NMEA -> channel) and NTRIP thread (RTCM -> receiver),
 //! including periodic GGA upload for VRS and automatic reconnect.
 
+use anyhow::{Context, Result};
 use gnss_vermessung::demux::{Demux, Item};
 use gnss_vermessung::nmea::{self, Sentence};
 use gnss_vermessung::ntrip::NtripConfig;
 use gnss_vermessung::rtcm::RtcmScanner;
-use anyhow::{Context, Result};
 use serialport::SerialPort;
 use std::io::{Read, Write};
 use std::sync::mpsc::Sender;
@@ -90,7 +90,7 @@ pub fn spawn_ntrip(
                 }
                 thread::sleep(Duration::from_millis(500));
             };
-            let mut stream = match cfg.open(Some(&gga)) {
+            let mut stream = match cfg.open(Some(&gga), &mut Vec::new()) {
                 Ok(s) => s,
                 Err(e) => {
                     let mut st = status.lock().unwrap();
@@ -130,9 +130,10 @@ pub fn spawn_ntrip(
                 }
                 if last_upload.elapsed() >= gga_interval {
                     if let Some(g) = last_gga.lock().unwrap().clone()
-                        && let Err(e) = stream.send_gga(&g) {
-                            break format!("GGA-Upload: {e}");
-                        }
+                        && let Err(e) = stream.send_gga(&g)
+                    {
+                        break format!("GGA-Upload: {e}");
+                    }
                     last_upload = Instant::now();
                 }
             };

@@ -3,11 +3,11 @@
 //! Autor:    Johann Gerner
 
 use crate::widgets::*;
+use chrono::{Datelike, Local, TimeDelta};
 use eframe::egui::{self, RichText, Ui};
 use gnss_vermessung::config::STALE_AFTER;
 use gnss_vermessung::gtime;
 use gnss_vermessung::model::State;
-use chrono::{Datelike, Local, TimeDelta};
 
 pub fn show(ui: &mut Ui, st: &State) {
     egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {

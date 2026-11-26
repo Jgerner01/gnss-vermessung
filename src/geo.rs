@@ -75,7 +75,12 @@ fn kruger() -> Kruger {
         4583.0 / 161280.0 * n5 - 108847.0 / 3991680.0 * n6,
         20648693.0 / 638668800.0 * n6,
     ];
-    Kruger { n, a_hat, alpha, beta }
+    Kruger {
+        n,
+        a_hat,
+        alpha,
+        beta,
+    }
 }
 
 pub fn central_meridian(zone: u8) -> f64 {
@@ -115,7 +120,13 @@ pub fn geo_to_utm(p: &Geographic, zone: u8) -> Utm {
         * (1.0 + (1.0 - e * e) * phi.tan().powi(2)).sqrt()
         * ((sigma * sigma + tau * tau) / (t * t + lam.cos().powi(2))).sqrt();
     let _ = k.n;
-    Utm { zone, east, north, k: scale, gamma: gamma * 180.0 / PI }
+    Utm {
+        zone,
+        east,
+        north,
+        k: scale,
+        gamma: gamma * 180.0 / PI,
+    }
 }
 
 /// ETRS89/UTM -> ETRS89 geographic (height is passed through).
@@ -160,12 +171,47 @@ pub fn geo_to_ecef(g: &Geographic) -> [f64; 3] {
     let e2 = GRS80_F * (2.0 - GRS80_F);
     let (lat, lon) = (g.lat.to_radians(), g.lon.to_radians());
     let n = GRS80_A / (1.0 - e2 * lat.sin().powi(2)).sqrt();
-    [(n + g.h) * lat.cos() * lon.cos(), (n + g.h) * lat.cos() * lon.sin(), (n * (1.0 - e2) + g.h) * lat.sin()]
+    [
+        (n + g.h) * lat.cos() * lon.cos(),
+        (n + g.h) * lat.cos() * lon.sin(),
+        (n * (1.0 - e2) + g.h) * lat.sin(),
+    ]
+}
+
+/// Kartesische Erdkoordinaten [m] in geographische Koordinaten (GRS80), iterativ.
+pub fn ecef_to_geo(x: [f64; 3]) -> Geographic {
+    const ITERATIONS: usize = 6;
+    let e2 = GRS80_F * (2.0 - GRS80_F);
+    let p = x[0].hypot(x[1]);
+    let mut lat = x[2].atan2(p * (1.0 - e2));
+    let mut h = 0.0;
+    for _ in 0..ITERATIONS {
+        let n = GRS80_A / (1.0 - e2 * lat.sin().powi(2)).sqrt();
+        h = p / lat.cos() - n;
+        lat = x[2].atan2(p * (1.0 - e2 * n / (n + h)));
+    }
+    Geographic {
+        lat: lat.to_degrees(),
+        lon: x[1].atan2(x[0]).to_degrees(),
+        h,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ecef_roundtrip() {
+        let g = Geographic {
+            lat: 48.831_234_5,
+            lon: 12.955_432_1,
+            h: 368.912,
+        };
+        let back = ecef_to_geo(geo_to_ecef(&g));
+        assert!((back.lat - g.lat).abs() < 1e-10 && (back.lon - g.lon).abs() < 1e-10);
+        assert!((back.h - g.h).abs() < 1e-5);
+    }
 
     // reference values from PROJ (EPSG:4258 -> EPSG:25832)
     const REF: [(f64, f64, f64, f64); 4] = [
@@ -195,7 +241,14 @@ mod tests {
 
     #[test]
     fn scale_on_central_meridian() {
-        let u = geo_to_utm(&Geographic { lat: 48.0, lon: 9.0, h: 0.0 }, 32);
+        let u = geo_to_utm(
+            &Geographic {
+                lat: 48.0,
+                lon: 9.0,
+                h: 0.0,
+            },
+            32,
+        );
         assert!((u.k - 0.9996).abs() < 1e-9 && u.gamma.abs() < 1e-12);
     }
 }

@@ -5,7 +5,7 @@
 //! regular spacing, comment lines starting with '#'. Convert other GCG2016
 //! delivery formats to this layout once.
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use std::path::Path;
 
 pub enum HeightModel {
@@ -14,6 +14,8 @@ pub enum HeightModel {
     /// constant height anomaly, e.g. from a local Höhenanschluss
     Constant(f64),
     Grid(Grid),
+    /// SAPOS-Transformationsnachrichten mit der Höhenanomalie des Empfängers zur Prüfung
+    Sapos(Box<(crate::transform::Transformation, Option<f64>)>),
 }
 
 impl HeightModel {
@@ -23,6 +25,7 @@ impl HeightModel {
             HeightModel::None => None,
             HeightModel::Constant(z) => Some(*z),
             HeightModel::Grid(g) => g.interpolate(lat, lon),
+            HeightModel::Sapos(t) => t.0.height(lat, lon, t.1).ok().map(|c| c.zeta),
         }
     }
 }
@@ -47,7 +50,10 @@ impl Grid {
             if l.is_empty() || l.starts_with('#') {
                 continue;
             }
-            let v: Vec<f64> = l.split_whitespace().filter_map(|x| x.parse().ok()).collect();
+            let v: Vec<f64> = l
+                .split_whitespace()
+                .filter_map(|x| x.parse().ok())
+                .collect();
             if v.len() >= 3 {
                 pts.push((v[0], v[1], v[2]));
             }
@@ -69,7 +75,10 @@ impl Grid {
         let lons = uniq(|p| p.1);
         let (nlat, nlon) = (lats.len(), lons.len());
         if nlat < 2 || nlon < 2 || nlat * nlon != pts.len() {
-            bail!("Quasigeoid: kein vollständiges regelmäßiges Gitter ({nlat}x{nlon} vs {} Punkte)", pts.len());
+            bail!(
+                "Quasigeoid: kein vollständiges regelmäßiges Gitter ({nlat}x{nlon} vs {} Punkte)",
+                pts.len()
+            );
         }
         let (lat0, lon0) = (lats[0], lons[0]);
         let dlat = (lats[nlat - 1] - lat0) / (nlat - 1) as f64;
@@ -80,7 +89,15 @@ impl Grid {
             let j = ((lo - lon0) / dlon).round() as usize;
             z[i * nlon + j] = zz;
         }
-        Ok(Grid { lat0, lon0, dlat, dlon, nlat, nlon, z })
+        Ok(Grid {
+            lat0,
+            lon0,
+            dlat,
+            dlon,
+            nlat,
+            nlon,
+            z,
+        })
     }
 
     /// bilinear interpolation

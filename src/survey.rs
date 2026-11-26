@@ -1,6 +1,6 @@
 //! Point measurement: epoch collection, quality filter, averaging, CSV export.
 
-use crate::geo::{geo_to_utm, Geographic};
+use crate::geo::{Geographic, geo_to_utm};
 use crate::height::HeightModel;
 use crate::nmea::{FixQuality, Gga, Gst};
 use anyhow::Result;
@@ -68,7 +68,14 @@ pub fn check_epoch(gga: &Gga, gst: Option<&Gst>, c: &Criteria) -> Option<String>
 }
 
 pub fn to_epoch(gga: &Gga, c: &Criteria) -> Epoch {
-    let u = geo_to_utm(&Geographic { lat: gga.lat, lon: gga.lon, h: 0.0 }, c.zone);
+    let u = geo_to_utm(
+        &Geographic {
+            lat: gga.lat,
+            lon: gga.lon,
+            h: 0.0,
+        },
+        c.zone,
+    );
     Epoch {
         east: u.east_prefixed(),
         north: u.north,
@@ -158,11 +165,27 @@ mod tests {
     /// Ohne GST mit gleicher Zeit darf keine Epoche angenommen werden.
     #[test]
     fn epoch_without_accuracy_is_rejected() {
-        let body = "GNGGA,101530.00,4848.1234567,N,01248.7654321,E,4,24,0.55,320.123,M,47.456,M,1.0,0000";
+        let body =
+            "GNGGA,101530.00,4848.1234567,N,01248.7654321,E,4,24,0.55,320.123,M,47.456,M,1.0,0000";
         let line = format!("${body}*{:02X}", nmea::checksum(body));
-        let Ok(Sentence::Gga(g)) = nmea::parse(&line) else { panic!() };
-        let c = Criteria { epochs: 1, max_sigma_2d: 0.02, max_sigma_h: 0.04, max_age: 5.0, antenna_height: 0.0, zone: 32 };
-        let mut gst = Gst { utc: "101529.00".into(), rms: 0.0, sigma_lat: 0.005, sigma_lon: 0.005, sigma_alt: 0.01 };
+        let Ok(Sentence::Gga(g)) = nmea::parse(&line) else {
+            panic!()
+        };
+        let c = Criteria {
+            epochs: 1,
+            max_sigma_2d: 0.02,
+            max_sigma_h: 0.04,
+            max_age: 5.0,
+            antenna_height: 0.0,
+            zone: 32,
+        };
+        let mut gst = Gst {
+            utc: "101529.00".into(),
+            rms: 0.0,
+            sigma_lat: 0.005,
+            sigma_lon: 0.005,
+            sigma_alt: 0.01,
+        };
         assert!(check_epoch(&g, None, &c).is_some());
         assert!(check_epoch(&g, Some(&gst), &c).is_some());
         gst.utc = g.utc.clone();
@@ -180,7 +203,13 @@ mod tests {
     fn stats() {
         let ep: Vec<Epoch> = [0.0, 0.01, -0.01]
             .iter()
-            .map(|d| Epoch { east: 32_500_000.0 + d, north: 5_400_000.0, h: 400.0 + d, lat: 48.7, lon: 12.9 })
+            .map(|d| Epoch {
+                east: 32_500_000.0 + d,
+                north: 5_400_000.0,
+                h: 400.0 + d,
+                lat: 48.7,
+                lon: 12.9,
+            })
             .collect();
         let r = evaluate("1", &ep, 0, &HeightModel::Constant(47.0));
         assert!((r.east - 32_500_000.0).abs() < 1e-9);

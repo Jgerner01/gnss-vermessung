@@ -4,7 +4,6 @@
 
 use crate::app::Action;
 use crate::view_update::Updater;
-use gnss_vermessung::version;
 use crate::widgets::*;
 use eframe::egui::{self, Ui};
 use gnss_vermessung::config::UTM_ZONE;
@@ -12,6 +11,7 @@ use gnss_vermessung::geo::{Geographic, Utm, geo_to_utm, utm_to_geo};
 use gnss_vermessung::model::State;
 use gnss_vermessung::settings::{HeightMode, Settings};
 use gnss_vermessung::ubx;
+use gnss_vermessung::version;
 
 #[derive(Default, PartialEq, Clone, Copy)]
 pub enum ConfigTab {
@@ -51,7 +51,10 @@ pub fn list_ports() -> Vec<(String, String)> {
 }
 
 fn grid(ui: &mut Ui, id: &str, add: impl FnOnce(&mut Ui)) {
-    egui::Grid::new(id).num_columns(2).spacing([16.0, 6.0]).show(ui, add);
+    egui::Grid::new(id)
+        .num_columns(2)
+        .spacing([16.0, 6.0])
+        .show(ui, add);
 }
 
 fn text(ui: &mut Ui, label: &str, value: &mut String) {
@@ -60,7 +63,13 @@ fn text(ui: &mut Ui, label: &str, value: &mut String) {
     ui.end_row();
 }
 
-fn num<N: egui::emath::Numeric>(ui: &mut Ui, label: &str, v: &mut N, range: std::ops::RangeInclusive<N>, speed: f64) {
+fn num<N: egui::emath::Numeric>(
+    ui: &mut Ui,
+    label: &str,
+    v: &mut N,
+    range: std::ops::RangeInclusive<N>,
+    speed: f64,
+) {
     ui.label(label);
     number(ui, v, range, speed);
     ui.end_row();
@@ -72,12 +81,24 @@ fn check(ui: &mut Ui, label: &str, v: &mut bool) {
     ui.end_row();
 }
 
-pub fn show(ui: &mut Ui, st: &State, v: &mut ConfigView, s: &mut Settings, password: &mut String, connected: bool, actions: &mut Vec<Action>) {
+pub fn show(
+    ui: &mut Ui,
+    st: &State,
+    v: &mut ConfigView,
+    s: &mut Settings,
+    password: &mut String,
+    connected: bool,
+    actions: &mut Vec<Action>,
+) {
     ui.horizontal(|ui| {
         if ui.button("💾 Speichern").clicked() {
             actions.push(Action::SaveSettings);
         }
-        if ui.button("Verwerfen").on_hover_text("gespeicherte Werte neu laden").clicked() {
+        if ui
+            .button("Verwerfen")
+            .on_hover_text("gespeicherte Werte neu laden")
+            .clicked()
+        {
             actions.push(Action::ReloadSettings);
         }
         if ui.button("Werkseinstellungen …").clicked() {
@@ -234,9 +255,12 @@ pub fn show(ui: &mut Ui, st: &State, v: &mut ConfigView, s: &mut Settings, passw
                 num(ui, "Antennenoffset ARP → Phasenzentrum [m]", &mut s.antenna_offset, -1.0..=1.0, 0.001);
                 ui.label("Höhenbezug");
                 ui.vertical(|ui| {
+                    ui.checkbox(&mut s.sapos_transform, "DHHN2016 aus SAPOS-Transformationsnachrichten (RTCM 1023), hat Vorrang");
+                    ui.add_enabled_ui(!s.sapos_transform, |ui| {
                     ui.radio_value(&mut s.height_mode, HeightMode::Ellipsoidal, "ellipsoidisch (GRS80)");
                     ui.radio_value(&mut s.height_mode, HeightMode::Grid, "DHHN2016 über Quasigeoid-Gitter");
                     ui.radio_value(&mut s.height_mode, HeightMode::Constant, "DHHN2016 mit konstanter Höhenanomalie");
+                    });
                 });
                 ui.end_row();
                 match s.height_mode {
@@ -308,7 +332,13 @@ pub fn tools(ui: &mut Ui, t: &mut ToolsView) {
     if let (Some(lat), Some(lon)) = (parse(&t.lat), parse(&t.lon)) {
         if (-80.0..=84.0).contains(&lat) && (3.0..=15.0).contains(&lon) {
             let u = geo_to_utm(&Geographic { lat, lon, h: 0.0 }, UTM_ZONE);
-            ui.monospace(format!("Ost {:.3}   Nord {:.3}   Maßstab {:.8}   Meridiankonvergenz {:.6}°", u.east_prefixed(), u.north, u.k, u.gamma));
+            ui.monospace(format!(
+                "Ost {:.3}   Nord {:.3}   Maßstab {:.8}   Meridiankonvergenz {:.6}°",
+                u.east_prefixed(),
+                u.north,
+                u.k,
+                u.gamma
+            ));
         } else {
             ui.colored_label(WARN, "außerhalb des Bereichs der Zone 32");
         }
@@ -325,7 +355,16 @@ pub fn tools(ui: &mut Ui, t: &mut ToolsView) {
             east -= prefix;
         }
         if (100_000.0..900_000.0).contains(&east) && (0.0..9_400_000.0).contains(&north) {
-            let g = utm_to_geo(&Utm { zone: UTM_ZONE, east, north, k: 1.0, gamma: 0.0 }, 0.0);
+            let g = utm_to_geo(
+                &Utm {
+                    zone: UTM_ZONE,
+                    east,
+                    north,
+                    k: 1.0,
+                    gamma: 0.0,
+                },
+                0.0,
+            );
             ui.monospace(format!("Breite {:.9}°   Länge {:.9}°", g.lat, g.lon));
         } else {
             ui.colored_label(WARN, "keine gültigen UTM-Koordinaten");
@@ -333,37 +372,52 @@ pub fn tools(ui: &mut Ui, t: &mut ToolsView) {
     }
 }
 
-pub fn help(ui: &mut Ui, st: &State, s: &mut Settings, updater: &Updater, actions: &mut Vec<Action>) {
-    egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-        ui.heading(format!("GNSS-Vermessung {}", version::FULL));
-        ui.label(format!("Autor: {}", version::AUTHOR));
-        ui.label("RTK-Punktbestimmung mit simpleRTK2B (u-blox ZED-F9P) und SAPOS HEPS Bayern");
-        ui.separator();
-        updater.show(ui, actions);
-        ui.checkbox(&mut s.check_updates, "Beim Programmstart nach Updates suchen");
-        ui.separator();
-        ui.strong("Kurzanleitung");
-        for l in [
-            "1. Konfiguration → Schnittstelle: COM-Port wählen.",
-            "2. Konfiguration → SAPOS: Benutzer und Passwort eingeben, Speichern.",
-            "3. Antenne und Höhe sowie Punktdatei einstellen.",
-            "4. Verbinden (F5). Der Empfänger wird eingestellt, SAPOS startet.",
-            "5. Bei RTK FIX im Reiter Messen den Punkt aufnehmen und speichern.",
-        ] {
-            ui.label(l);
-        }
-        ui.separator();
-        ui.strong("Tastenkürzel");
-        table(ui, "keys", &[
-            ("F5", "Verbinden / Trennen".into()),
-            ("Leertaste", "Punkt messen".into()),
-            ("Eingabetaste", "Ergebnis speichern (neuer Punkt)".into()),
-            ("Esc", "Messung abbrechen".into()),
-        ]);
-        if let Some((sw, hw, ext)) = &st.version {
+pub fn help(
+    ui: &mut Ui,
+    st: &State,
+    s: &mut Settings,
+    updater: &Updater,
+    actions: &mut Vec<Action>,
+) {
+    egui::ScrollArea::vertical()
+        .auto_shrink(false)
+        .show(ui, |ui| {
+            ui.heading(format!("GNSS-Vermessung {}", version::FULL));
+            ui.label(format!("Autor: {}", version::AUTHOR));
+            ui.label("RTK-Punktbestimmung mit simpleRTK2B (u-blox ZED-F9P) und SAPOS HEPS Bayern");
             ui.separator();
-            ui.strong("Empfänger");
-            ui.monospace(format!("Software {sw}\nHardware {hw}\n{}", ext.join("\n")));
-        }
-    });
+            updater.show(ui, actions);
+            ui.checkbox(
+                &mut s.check_updates,
+                "Beim Programmstart nach Updates suchen",
+            );
+            ui.separator();
+            ui.strong("Kurzanleitung");
+            for l in [
+                "1. Konfiguration → Schnittstelle: COM-Port wählen.",
+                "2. Konfiguration → SAPOS: Benutzer und Passwort eingeben, Speichern.",
+                "3. Antenne und Höhe sowie Punktdatei einstellen.",
+                "4. Verbinden (F5). Der Empfänger wird eingestellt, SAPOS startet.",
+                "5. Bei RTK FIX im Reiter Messen den Punkt aufnehmen und speichern.",
+            ] {
+                ui.label(l);
+            }
+            ui.separator();
+            ui.strong("Tastenkürzel");
+            table(
+                ui,
+                "keys",
+                &[
+                    ("F5", "Verbinden / Trennen".into()),
+                    ("Leertaste", "Punkt messen".into()),
+                    ("Eingabetaste", "Ergebnis speichern (neuer Punkt)".into()),
+                    ("Esc", "Messung abbrechen".into()),
+                ],
+            );
+            if let Some((sw, hw, ext)) = &st.version {
+                ui.separator();
+                ui.strong("Empfänger");
+                ui.monospace(format!("Software {sw}\nHardware {hw}\n{}", ext.join("\n")));
+            }
+        });
 }

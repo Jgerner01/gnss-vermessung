@@ -4,8 +4,8 @@
 
 use crate::config::*;
 use crate::demux::{Demux, Item};
-use crate::model::{NtripPhase, NtripState, RawKind, State};
-use crate::ntrip::NtripConfig;
+use crate::model::{NtripPhase, NtripState, State};
+use crate::ntrip::{Direction, NtripConfig};
 use crate::ubx::{self, ReceiverSetup};
 use anyhow::{Context, Result};
 use std::fs::File;
@@ -58,6 +58,8 @@ pub struct Engine {
     tx: Sender<Vec<u8>>,
     stop: Arc<AtomicBool>,
     ntrip_stop: Option<Arc<AtomicBool>>,
+    /// Korrekturdaten an den Empfänger weiterleiten
+    forward: Arc<AtomicBool>,
     recorder: Recorder,
     notify: Notify,
     threads: Vec<JoinHandle<()>>,
@@ -86,7 +88,8 @@ impl Engine {
                         match rx.recv_timeout(SERIAL_TIMEOUT) {
                             Ok(data) => {
                                 if let Err(e) = writer.write_all(&data) {
-                                    lock(&st).link_error = Some(format!("Schreiben an Empfänger: {e}"));
+                                    lock(&st).link_error =
+                                        Some(format!("Schreiben an Empfänger: {e}"));
                                     nt();
                                     break;
                                 }
@@ -99,16 +102,34 @@ impl Engine {
                 (Box::new(port), None)
             }
             Source::Replay { path, speed } => {
-                let f = File::open(&path).with_context(|| format!("Datei {} nicht lesbar", path.display()))?;
+                let f = File::open(&path)
+                    .with_context(|| format!("Datei {} nicht lesbar", path.display()))?;
                 (Box::new(f), Some(speed.max(0.01)))
             }
         };
 
         lock(&state).replay = replay_speed.is_some();
-        let (st, sp, rec, nt) = (state.clone(), stop.clone(), recorder.clone(), notify.clone());
-        threads.push(thread::spawn(move || read_loop(reader, replay_speed, st, sp, rec, nt)));
+        let (st, sp, rec, nt) = (
+            state.clone(),
+            stop.clone(),
+            recorder.clone(),
+            notify.clone(),
+        );
+        threads.push(thread::spawn(move || {
+            read_loop(reader, replay_speed, st, sp, rec, nt)
+        }));
 
-        Ok(Engine { state, tx, stop, ntrip_stop: None, recorder, notify, threads, replay: replay_speed.is_some() })
+        Ok(Engine {
+            state,
+            tx,
+            stop,
+            ntrip_stop: None,
+            forward: Arc::new(AtomicBool::new(true)),
+            recorder,
+            notify,
+            threads,
+            replay: replay_speed.is_some(),
+        })
     }
 
     pub fn state(&self) -> MutexGuard<'_, State> {
@@ -128,7 +149,12 @@ impl Engine {
             s.config_running = true;
             s.config_log.clear();
         }
-        let (state, tx, stop, notify) = (self.state.clone(), self.tx.clone(), self.stop.clone(), self.notify.clone());
+        let (state, tx, stop, notify) = (
+            self.state.clone(),
+            self.tx.clone(),
+            self.stop.clone(),
+            self.notify.clone(),
+        );
         thread::spawn(move || {
             let mut unanswered = 0;
             for step in ubx::gui_config(&setup, layers) {
@@ -138,14 +164,25 @@ impl Engine {
                 }
                 let start = Instant::now();
                 let mut answer = None;
-                while answer.is_none() && start.elapsed() < ACK_TIMEOUT && !stop.load(Ordering::Relaxed) {
+                while answer.is_none()
+                    && start.elapsed() < ACK_TIMEOUT
+                    && !stop.load(Ordering::Relaxed)
+                {
                     thread::sleep(Duration::from_millis(10));
-                    answer = lock(&state).acks.iter().find(|a| a.0 == 0x06 && a.1 == 0x8A).map(|a| a.2);
+                    answer = lock(&state)
+                        .acks
+                        .iter()
+                        .find(|a| a.0 == 0x06 && a.1 == 0x8A)
+                        .map(|a| a.2);
                 }
                 let mut s = lock(&state);
                 s.config_log.push((step.label.to_string(), answer));
                 if answer != Some(true) {
-                    let why = if answer.is_some() { "abgelehnt" } else { "ohne Antwort" };
+                    let why = if answer.is_some() {
+                        "abgelehnt"
+                    } else {
+                        "ohne Antwort"
+                    };
                     s.event(format!("Konfiguration „{}“ {why}", step.label));
                 }
                 drop(s);
@@ -180,10 +217,16 @@ impl Engine {
             s.ntrip.mountpoint = cfg.mountpoint.clone();
             s.rtcm_feedback.clear();
         }
-        let (state, tx, stop, notify) = (self.state.clone(), self.tx.clone(), self.stop.clone(), self.notify.clone());
+        let (state, tx, stop, notify) = (
+            self.state.clone(),
+            self.tx.clone(),
+            self.stop.clone(),
+            self.notify.clone(),
+        );
+        let forward = self.forward.clone();
         thread::spawn(move || {
             let stopped = move || stop.load(Ordering::Relaxed) || own_stop.load(Ordering::Relaxed);
-            ntrip_loop(cfg, gga_interval, state, tx, notify, stopped);
+            ntrip_loop(cfg, gga_interval, state, tx, notify, forward, stopped);
         });
     }
 
@@ -194,7 +237,22 @@ impl Engine {
             flag.store(true, Ordering::Relaxed);
             s.ntrip.phase = NtripPhase::Off;
             s.ntrip.connected_since = None;
+            s.comm_log(Direction::Info, false, "Verbindung beendet");
         }
+    }
+
+    /// Schaltet die Weitergabe der Korrekturdaten an den Empfänger; SAPOS bleibt verbunden.
+    pub fn set_forward(&self, on: bool) {
+        if self.forward.swap(on, Ordering::Relaxed) != on {
+            let text = if on { "Korrekturen werden wieder an den Empfänger gegeben" } else { "Korrekturen werden nicht an den Empfänger gegeben" };
+            let mut s = self.state();
+            s.comm_log(Direction::Info, false, text);
+            s.event(text);
+        }
+    }
+
+    pub fn forwarding(&self) -> bool {
+        self.forward.load(Ordering::Relaxed)
     }
 
     pub fn ntrip_running(&self) -> bool {
@@ -203,7 +261,8 @@ impl Engine {
 
     /// Zeichnet alle Bytes des Empfängers unverändert auf.
     pub fn start_recording(&self, path: &Path) -> Result<()> {
-        let f = File::create(path).with_context(|| format!("Aufzeichnung {} nicht anlegbar", path.display()))?;
+        let f = File::create(path)
+            .with_context(|| format!("Aufzeichnung {} nicht anlegbar", path.display()))?;
         *lock(&self.recorder) = Some((f, path.to_path_buf(), 0));
         Ok(())
     }
@@ -240,7 +299,11 @@ fn read_loop(
     let stopped = || stop.load(Ordering::Relaxed);
     let mut demux = Demux::default();
     let mut buf = [0u8; READ_BUFFER];
-    let size = if replay_speed.is_some() { REPLAY_BUFFER } else { READ_BUFFER };
+    let size = if replay_speed.is_some() {
+        REPLAY_BUFFER
+    } else {
+        READ_BUFFER
+    };
     let mut last_itow = None;
     while !stopped() {
         match reader.read(&mut buf[..size]) {
@@ -268,13 +331,21 @@ fn read_loop(
                 for item in demux.feed(&buf[..n]) {
                     if let Some(speed) = replay_speed {
                         // neue Epoche (NAV-PVT): Abstand zur vorigen abwarten
-                        if let Item::Ubx { class: 0x01, id: 0x07, raw } = &item {
+                        if let Item::Ubx {
+                            class: 0x01,
+                            id: 0x07,
+                            raw,
+                        } = &item
+                        {
                             if let Some(b) = raw.get(6..10) {
                                 let itow = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
                                 if let Some(prev) = last_itow {
                                     let gap = itow.saturating_sub(prev).min(REPLAY_MAX_GAP_MS);
                                     notify();
-                                    if !pause(Duration::from_secs_f64(gap as f64 / 1000.0 / speed), stopped) {
+                                    if !pause(
+                                        Duration::from_secs_f64(gap as f64 / 1000.0 / speed),
+                                        stopped,
+                                    ) {
                                         return;
                                     }
                                 }
@@ -286,7 +357,11 @@ fn read_loop(
                 }
                 notify();
             }
-            Err(e) if matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::Interrupted) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::Interrupted
+                ) => {}
             Err(e) => {
                 let mut s = lock(&state);
                 s.link_error = Some(format!("Verbindung zum Empfänger verloren: {e}"));
@@ -304,6 +379,7 @@ fn ntrip_loop(
     state: Arc<Mutex<State>>,
     tx: Sender<Vec<u8>>,
     notify: Notify,
+    forward: Arc<AtomicBool>,
     stopped: impl Fn() -> bool,
 ) {
     // Zustandsänderung nur, solange dieser Thread noch gültig ist
@@ -319,7 +395,10 @@ fn ntrip_loop(
     while !stopped() {
         // VRS braucht zuerst eine gültige Position
         let gga = loop {
-            if let Some(g) = lock(&state).fresh_gga(GGA_UPLOAD_MAX_AGE).map(|g| g.raw.clone()) {
+            if let Some(g) = lock(&state)
+                .fresh_gga(GGA_UPLOAD_MAX_AGE)
+                .map(|g| g.raw.clone())
+            {
                 break g;
             }
             update(&mut |s| s.ntrip.phase = NtripPhase::WaitPosition);
@@ -328,16 +407,28 @@ fn ntrip_loop(
             }
         };
         update(&mut |s| s.ntrip.phase = NtripPhase::Connecting);
-        let mut stream = match cfg.open(Some(&gga)) {
+        let mut transcript = Vec::new();
+        let opened = cfg.open(Some(&gga), &mut transcript);
+        update(&mut |s| {
+            for (direction, line) in &transcript {
+                s.comm_log(*direction, false, line.clone());
+            }
+        });
+        let mut stream = match opened {
             Ok(s) => s,
             Err(e) => {
                 let text = format!("{e:#}");
                 // falsche Zugangsdaten nicht wiederholen (Gefahr der Sperre)
                 let auth = text.contains("Authentifizierung");
                 update(&mut |s| {
-                    s.ntrip.phase = if auth { NtripPhase::AuthError } else { NtripPhase::Error };
+                    s.ntrip.phase = if auth {
+                        NtripPhase::AuthError
+                    } else {
+                        NtripPhase::Error
+                    };
                     s.ntrip.last_error = Some(text.clone());
                     s.event(text.clone());
+                    s.comm_log(Direction::Info, false, text.clone());
                 });
                 if auth || !pause(backoff, &stopped) {
                     return;
@@ -363,23 +454,21 @@ fn ntrip_loop(
             if stopped() {
                 return;
             }
-            if tx.send(buf[..n].to_vec()).is_err() {
+            if forward.load(Ordering::Relaxed) && tx.send(buf[..n].to_vec()).is_err() {
                 return;
             }
             backoff = NTRIP_BACKOFF_MIN;
-            update(&mut |s| {
-                s.ntrip.count(n);
-                let types = s.ntrip.scanner.feed(&buf[..n]);
-                if !types.is_empty() {
-                    let name = types.iter().map(u16::to_string).collect::<Vec<_>>().join(",");
-                    s.raw.push(RawKind::Rtcm, format!("RTCM {name}"), buf[..n].to_vec());
-                }
-            });
+            update(&mut |s| s.corrections(&buf[..n]));
             if last_upload.elapsed() >= gga_interval {
-                if let Some(g) = lock(&state).fresh_gga(GGA_UPLOAD_MAX_AGE).map(|g| g.raw.clone()) {
+                // erst kopieren: die Sperre darf beim Senden und Protokollieren nicht mehr gehalten werden
+                let gga = lock(&state)
+                    .fresh_gga(GGA_UPLOAD_MAX_AGE)
+                    .map(|g| g.raw.clone());
+                if let Some(g) = gga {
                     if let Err(e) = stream.send_gga(&g) {
                         break format!("GGA-Upload: {e}");
                     }
+                    update(&mut |s| s.comm_log(Direction::Sent, false, g.clone()));
                 }
                 last_upload = Instant::now();
             }
@@ -390,9 +479,79 @@ fn ntrip_loop(
             s.ntrip.reconnects += 1;
             s.ntrip.last_error = Some(error.clone());
             s.event(format!("SAPOS: {error}"));
+            s.comm_log(Direction::Info, false, error.clone());
         });
         if !pause(backoff, &stopped) {
             return;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::nmea;
+    use std::net::TcpListener;
+
+    /// Nachgebildeter Caster: Nach dem GGA-Upload muss der Zustand weiter zugänglich bleiben.
+    #[test]
+    fn gga_upload_does_not_block_state() {
+        const WAIT: Duration = Duration::from_secs(3);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut request = [0u8; 2048];
+            let _ = socket.read(&mut request).unwrap();
+            socket.write_all(b"ICY 200 OK\r\n").unwrap();
+            while socket.write_all(&[0u8; 16]).is_ok() {
+                thread::sleep(Duration::from_millis(50));
+            }
+        });
+        let state = Arc::new(Mutex::new(State::default()));
+        let body =
+            "GNGGA,101530.00,4848.1234567,N,01248.7654321,E,4,24,0.55,320.123,M,47.456,M,1.0,0000";
+        let line = format!("${body}*{:02X}", nmea::checksum(body));
+        lock(&state).apply(Item::Nmea(line.clone()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, _rx) = mpsc::channel();
+        let (st, sp) = (state.clone(), stop.clone());
+        let cfg = NtripConfig {
+            host: "127.0.0.1".into(),
+            port,
+            mountpoint: "m".into(),
+            user: "u".into(),
+            password: "p".into(),
+            rev2: false,
+        };
+        thread::spawn(move || {
+            ntrip_loop(
+                cfg,
+                Duration::from_millis(100),
+                st,
+                tx,
+                Arc::new(|| {}),
+                Arc::new(AtomicBool::new(true)),
+                move || sp.load(Ordering::Relaxed),
+            );
+        });
+        // der erste Upload steht nach der Anfrage im Protokoll, der zweite folgt im Abstand
+        let uploads = || {
+            let s = state.try_lock().ok()?;
+            Some(
+                s.comm
+                    .iter()
+                    .filter(|e| e.direction == Direction::Sent && e.text == line)
+                    .count(),
+            )
+        };
+        let start = Instant::now();
+        let mut seen = 0;
+        while seen < 3 && start.elapsed() < WAIT {
+            thread::sleep(Duration::from_millis(20));
+            seen = uploads().unwrap_or(seen);
+        }
+        stop.store(true, Ordering::Relaxed);
+        assert!(seen >= 3, "nur {seen} GGA-Uploads, Zustand blockiert");
     }
 }

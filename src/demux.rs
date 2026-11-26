@@ -69,7 +69,11 @@ impl Demux {
                     return Step::Skip;
                 }
             }
-            return if b.len() < NMEA_MAX { Step::Wait } else { Step::Skip };
+            return if b.len() < NMEA_MAX {
+                Step::Wait
+            } else {
+                Step::Skip
+            };
         }
         if b[0] != UBX_SYNC[0] {
             return Step::Skip;
@@ -99,7 +103,14 @@ impl Demux {
         if [a, c] != b[total - UBX_CHECKSUM..total] {
             return Step::Skip;
         }
-        Step::Take(total, Item::Ubx { class: b[2], id: b[3], raw: b[..total].to_vec() })
+        Step::Take(
+            total,
+            Item::Ubx {
+                class: b[2],
+                id: b[3],
+                raw: b[..total].to_vec(),
+            },
+        )
     }
 }
 
@@ -127,7 +138,10 @@ mod tests {
         data.extend(&ubx);
         let mut d = Demux::default();
         let items: Vec<Item> = data.iter().flat_map(|&b| d.feed(&[b])).collect();
-        let good: Vec<&Item> = items.iter().filter(|i| !matches!(i, Item::Junk(_))).collect();
+        let good: Vec<&Item> = items
+            .iter()
+            .filter(|i| !matches!(i, Item::Junk(_)))
+            .collect();
         assert_eq!(good.len(), 3);
         assert_eq!(good[0], &Item::Nmea("$GNGGA,1*00".into()));
         assert!(matches!(good[2], Item::Ubx { class: 1, id: 7, raw } if *raw == ubx));

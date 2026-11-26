@@ -108,7 +108,9 @@ impl Measurement {
     /// Zeitspanne der angenommenen Epochen [s].
     pub fn seconds(&self) -> f64 {
         match (self.accepted.first(), self.accepted.last()) {
-            (Some(a), Some(b)) => ((b.1.itow + MS_PER_WEEK - a.1.itow) % MS_PER_WEEK) as f64 / 1000.0,
+            (Some(a), Some(b)) => {
+                ((b.1.itow + MS_PER_WEEK - a.1.itow) % MS_PER_WEEK) as f64 / 1000.0
+            }
             _ => 0.0,
         }
     }
@@ -124,18 +126,33 @@ impl Measurement {
         if let Some(reason) = self.criteria.check(s) {
             *self.rejected.entry(reason).or_default() += 1;
             self.last_rejection = Some(reason);
-            if self.criteria.restart_on_fix_loss && s.fix != Fix::Fixed && !self.accepted.is_empty() {
+            if self.criteria.restart_on_fix_loss && s.fix != Fix::Fixed && !self.accepted.is_empty()
+            {
                 self.accepted.clear();
                 self.restarts += 1;
             }
             return;
         }
-        let u = geo_to_utm(&Geographic { lat: s.lat, lon: s.lon, h: 0.0 }, UTM_ZONE);
+        let u = geo_to_utm(
+            &Geographic {
+                lat: s.lat,
+                lon: s.lon,
+                h: 0.0,
+            },
+            UTM_ZONE,
+        );
         let antenna = self.request.pole_height + self.request.antenna_offset;
-        let epoch = Epoch { east: u.east_prefixed(), north: u.north, h: s.h - antenna, lat: s.lat, lon: s.lon };
+        let epoch = Epoch {
+            east: u.east_prefixed(),
+            north: u.north,
+            h: s.h - antenna,
+            lat: s.lat,
+            lon: s.lon,
+        };
         self.accepted.push((epoch, s.clone()));
         self.last_rejection = None;
-        self.done = self.accepted.len() >= self.criteria.epochs && self.seconds() >= self.criteria.min_seconds;
+        self.done = self.accepted.len() >= self.criteria.epochs
+            && self.seconds() >= self.criteria.min_seconds;
     }
 
     /// Mittel und Streuung der angenommenen Epochen.
@@ -144,7 +161,12 @@ impl Measurement {
             return None;
         }
         let epochs: Vec<Epoch> = self.accepted.iter().map(|a| a.0.clone()).collect();
-        Some(survey::evaluate(&self.request.nr, &epochs, self.rejected_total(), hm))
+        Some(survey::evaluate(
+            &self.request.nr,
+            &epochs,
+            self.rejected_total(),
+            hm,
+        ))
     }
 }
 
@@ -164,7 +186,14 @@ mod tests {
             pdop: 1.2,
             age: Some(1.0),
             complete: true,
-            cov: Some(Cov { itow, valid: true, nn: 4e-5, ee: 4e-5, dd: 1e-4, ne: 0.0 }),
+            cov: Some(Cov {
+                itow,
+                valid: true,
+                nn: 4e-5,
+                ee: 4e-5,
+                dd: 1e-4,
+                ne: 0.0,
+            }),
             ..Default::default()
         }
     }
@@ -173,19 +202,57 @@ mod tests {
     fn rejects_missing_information() {
         let c = Criteria::default();
         assert_eq!(c.check(&good(0)), None);
-        assert!(c.check(&Solution { cov: None, ..good(0) }).is_some());
-        assert!(c.check(&Solution { age: None, ..good(0) }).is_some());
-        assert!(c.check(&Solution { complete: false, ..good(0) }).is_some());
-        assert!(c.check(&Solution { fix: Fix::Float, ..good(0) }).is_some());
+        assert!(
+            c.check(&Solution {
+                cov: None,
+                ..good(0)
+            })
+            .is_some()
+        );
+        assert!(
+            c.check(&Solution {
+                age: None,
+                ..good(0)
+            })
+            .is_some()
+        );
+        assert!(
+            c.check(&Solution {
+                complete: false,
+                ..good(0)
+            })
+            .is_some()
+        );
+        assert!(
+            c.check(&Solution {
+                fix: Fix::Float,
+                ..good(0)
+            })
+            .is_some()
+        );
     }
 
     #[test]
     fn collects_until_count_and_duration() {
-        let request = PointRequest { nr: "1".into(), code: String::new(), remark: String::new(), pole_height: 2.0, antenna_offset: 0.1 };
-        let c = Criteria { epochs: 2, min_seconds: 3.0, restart_on_fix_loss: true, ..Default::default() };
+        let request = PointRequest {
+            nr: "1".into(),
+            code: String::new(),
+            remark: String::new(),
+            pole_height: 2.0,
+            antenna_offset: 0.1,
+        };
+        let c = Criteria {
+            epochs: 2,
+            min_seconds: 3.0,
+            restart_on_fix_loss: true,
+            ..Default::default()
+        };
         let mut m = Measurement::new(request, c);
         m.add(&good(1000));
-        m.add(&Solution { fix: Fix::Float, ..good(2000) });
+        m.add(&Solution {
+            fix: Fix::Float,
+            ..good(2000)
+        });
         assert_eq!((m.accepted.len(), m.restarts), (0, 1));
         for t in [3000, 4000, 5000] {
             m.add(&good(t));

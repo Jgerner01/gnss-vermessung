@@ -1,7 +1,7 @@
 //! NTRIP client (Rev1/Rev2 over plain TCP) for SAPOS HEPS.
 //! VRS mountpoints require the rover position as NMEA GGA upload.
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use base64::Engine;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -19,8 +19,7 @@ pub struct NtripConfig {
 
 impl NtripConfig {
     fn auth(&self) -> String {
-        base64::engine::general_purpose::STANDARD
-            .encode(format!("{}:{}", self.user, self.password))
+        base64::engine::general_purpose::STANDARD.encode(format!("{}:{}", self.user, self.password))
     }
 
     fn connect_tcp(&self) -> Result<TcpStream> {
@@ -61,10 +60,13 @@ impl NtripConfig {
         let mut status = String::new();
         reader.read_line(&mut status)?;
         if status.contains("401") {
-            bail!("NTRIP: Authentifizierung fehlgeschlagen ({})", status.trim());
+            bail!(
+                "NTRIP: Authentifizierung fehlgeschlagen ({})",
+                status.trim()
+            );
         }
         // Rev1 antwortet mit "SOURCETABLE 200 OK", Rev2 mit HTTP-Kopf (ggf. chunked)
-        let chunked = skip_header(&mut reader)?;
+        let chunked = read_header(&mut reader, &mut Vec::new())?;
         let mut body = Vec::new();
         // bei Abbruch oder Zeitüberschreitung die bis dahin empfangenen Zeilen verwenden
         Body::new(reader, chunked).read_to_end(&mut body).ok();
@@ -76,40 +78,87 @@ impl NtripConfig {
     }
 
     /// Open the correction stream. For Rev1, the initial GGA is sent after the header.
-    pub fn open(&self, gga: Option<&str>) -> Result<NtripStream> {
+    /// `log` erhält die gesendete Anfrage (ohne Zugangsdaten) und den Antwortkopf.
+    pub fn open(
+        &self,
+        gga: Option<&str>,
+        log: &mut Vec<(Direction, String)>,
+    ) -> Result<NtripStream> {
+        log.push((
+            Direction::Info,
+            format!("TCP-Verbindung zu {}:{}", self.host, self.port),
+        ));
         let mut s = self.connect_tcp()?;
-        s.write_all(self.request(&self.mountpoint, gga).as_bytes())?;
+        let request = self.request(&self.mountpoint, gga);
+        log.extend(masked(&request).into_iter().map(|l| (Direction::Sent, l)));
+        s.write_all(request.as_bytes())?;
 
         let mut reader = BufReader::new(s.try_clone()?);
         let mut status = String::new();
         reader.read_line(&mut status)?;
-        let ok = status.starts_with("ICY 200") || status.starts_with("HTTP/1.1 200") || status.starts_with("HTTP/1.0 200");
+        log.push((Direction::Received, status.trim_end().to_string()));
+        let ok = status.starts_with("ICY 200")
+            || status.starts_with("HTTP/1.1 200")
+            || status.starts_with("HTTP/1.0 200");
         if !ok {
             if status.contains("401") {
-                bail!("NTRIP: Authentifizierung fehlgeschlagen ({})", status.trim());
+                bail!(
+                    "NTRIP: Authentifizierung fehlgeschlagen ({})",
+                    status.trim()
+                );
             }
             bail!("NTRIP: unerwartete Antwort: {}", status.trim());
         }
         // skip remaining header (Rev2 or HTTP-style)
-        let chunked = !status.starts_with("ICY") && skip_header(&mut reader)?;
-        let mut st = NtripStream { reader: Body::new(reader, chunked), writer: s };
+        let mut header = Vec::new();
+        let chunked = !status.starts_with("ICY") && read_header(&mut reader, &mut header)?;
+        log.extend(header.into_iter().map(|l| (Direction::Received, l)));
+        let mut st = NtripStream {
+            reader: Body::new(reader, chunked),
+            writer: s,
+        };
         if !self.rev2 {
             if let Some(g) = gga {
                 st.send_gga(g)?;
+                log.push((Direction::Sent, g.trim().to_string()));
             }
         }
         Ok(st)
     }
 }
 
-/// Überliest den Antwortkopf bis zur Leerzeile; `true`, wenn die Daten chunked folgen.
-fn skip_header(reader: &mut impl BufRead) -> std::io::Result<bool> {
+/// Richtung eines Eintrags im Kommunikationsprotokoll.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Direction {
+    Sent,
+    Received,
+    Info,
+}
+
+/// Zeilen der Anfrage; die Zugangsdaten werden unkenntlich gemacht.
+fn masked(request: &str) -> Vec<String> {
+    request
+        .lines()
+        .filter(|l| !l.is_empty())
+        .map(|l| {
+            if l.starts_with("Authorization:") {
+                "Authorization: Basic ******** (verborgen)".to_string()
+            } else {
+                l.to_string()
+            }
+        })
+        .collect()
+}
+
+/// Liest den Antwortkopf bis zur Leerzeile; `true`, wenn die Daten chunked folgen.
+fn read_header(reader: &mut impl BufRead, lines: &mut Vec<String>) -> std::io::Result<bool> {
     let mut chunked = false;
     loop {
         let mut l = String::new();
         if reader.read_line(&mut l)? == 0 || l == "\r\n" || l == "\n" {
             return Ok(chunked);
         }
+        lines.push(l.trim_end().to_string());
         let l = l.to_ascii_lowercase();
         if l.starts_with("transfer-encoding:") && l.contains("chunked") {
             chunked = true;
@@ -128,7 +177,12 @@ struct Body<R> {
 
 impl<R: BufRead> Body<R> {
     fn new(inner: R, chunked: bool) -> Self {
-        Body { inner, chunked, remaining: 0, finished: false }
+        Body {
+            inner,
+            chunked,
+            remaining: 0,
+            finished: false,
+        }
     }
 
     /// Liest die Größenzeile des nächsten Chunks (hexadezimal, Erweiterungen nach ';').
@@ -202,17 +256,32 @@ mod tests {
     fn chunked_body() {
         let raw: &[u8] = b"Transfer-Encoding: chunked\r\n\r\n4\r\n\xd3\x00\r\n\r\nA;x=1\r\n0123456789\r\n0\r\n\r\n";
         let mut r = BufReader::with_capacity(3, raw);
-        assert!(skip_header(&mut r).unwrap());
+        assert!(read_header(&mut r, &mut Vec::new()).unwrap());
         let mut out = Vec::new();
         Body::new(r, true).read_to_end(&mut out).unwrap();
         assert_eq!(out, b"\xd3\x00\r\n0123456789");
     }
 
     #[test]
+    fn credentials_are_masked() {
+        let cfg = NtripConfig {
+            host: "h".into(),
+            port: 1,
+            mountpoint: "m".into(),
+            user: "benutzer".into(),
+            password: "geheim".into(),
+            rev2: true,
+        };
+        let lines = masked(&cfg.request("m", None)).join("\n");
+        assert!(lines.contains("verborgen"));
+        assert!(!lines.contains(&cfg.auth()) && !lines.contains("geheim"));
+    }
+
+    #[test]
     fn plain_body() {
         let raw: &[u8] = b"Content-Type: gnss/data\r\n\r\n4\r\nabc";
         let mut r = BufReader::new(raw);
-        assert!(!skip_header(&mut r).unwrap());
+        assert!(!read_header(&mut r, &mut Vec::new()).unwrap());
         let mut out = Vec::new();
         Body::new(r, false).read_to_end(&mut out).unwrap();
         assert_eq!(out, b"4\r\nabc");

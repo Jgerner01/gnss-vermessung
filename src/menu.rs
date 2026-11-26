@@ -31,14 +31,20 @@ pub fn run() -> Result<()> {
     };
 
     loop {
-        println!("\n=== GNSS-Vermessung {} – {} ===", gnss_vermessung::version::FULL, gnss_vermessung::version::AUTHOR);
+        println!(
+            "\n=== GNSS-Vermessung {} – {} ===",
+            gnss_vermessung::version::FULL,
+            gnss_vermessung::version::AUTHOR
+        );
         println!("  1  Empfänger konfigurieren");
         println!("  2  Mountpoints abrufen (SAPOS)");
         println!("  3  Live-Anzeige");
         println!("  4  Punktaufnahme");
         println!("  5  Koordinate umrechnen (ETRS89 -> UTM32)");
         println!("  0  Ende");
-        let Some(choice) = ask("Auswahl", "") else { break };
+        let Some(choice) = ask("Auswahl", "") else {
+            break;
+        };
         if choice == "0" {
             break;
         }
@@ -85,7 +91,11 @@ fn ask(prompt: &str, default: &str) -> Option<String> {
         return None;
     }
     let value = line.trim();
-    Some(if value.is_empty() { default.to_string() } else { value.to_string() })
+    Some(if value.is_empty() {
+        default.to_string()
+    } else {
+        value.to_string()
+    })
 }
 
 /// Wie `ask`, wiederholt die Frage aber, bis etwas eingegeben wurde.
@@ -132,7 +142,11 @@ fn config_args(s: &mut Settings) -> Option<Vec<String>> {
     let device = ask_device(s)?;
     let rate = ask_required("Messrate in ms", DEFAULT_RATE_MS)?;
     let save = ask("Dauerhaft im Empfänger speichern? (j/n)", "n")?;
-    let mut args = vec!["config".into(), format!("--device={device}"), format!("--rate={rate}")];
+    let mut args = vec![
+        "config".into(),
+        format!("--device={device}"),
+        format!("--rate={rate}"),
+    ];
     if save.eq_ignore_ascii_case("j") {
         args.push("--save".into());
     }

@@ -41,7 +41,12 @@ pub struct Info {
 
 /// Version „1.2.3“ oder „v1.2.3“ als vergleichbare Zahlen.
 pub fn parse_version(text: &str) -> Option<[u64; 3]> {
-    let parts: Vec<u64> = text.trim().trim_start_matches('v').split('.').map(|p| p.parse().ok()).collect::<Option<_>>()?;
+    let parts: Vec<u64> = text
+        .trim()
+        .trim_start_matches('v')
+        .split('.')
+        .map(|p| p.parse().ok())
+        .collect::<Option<_>>()?;
     parts.try_into().ok()
 }
 
@@ -51,7 +56,8 @@ pub fn package_name(tag: &str) -> String {
 
 /// Nur https-Adressen auf github.com ohne Benutzerangabe und Port.
 fn is_github_url(url: &str) -> bool {
-    url.strip_prefix("https://").is_some_and(|r| r.split(['/', '?', '#']).next() == Some("github.com"))
+    url.strip_prefix("https://")
+        .is_some_and(|r| r.split(['/', '?', '#']).next() == Some("github.com"))
 }
 
 /// Wertet die Antwort aus; `None`, wenn nichts Neueres oder kein vollständiges Paket vorliegt.
@@ -60,13 +66,18 @@ pub fn read_release(json: &str, current: &str) -> Result<Option<Info>> {
     if root["draft"].as_bool() == Some(true) || root["prerelease"].as_bool() == Some(true) {
         return Ok(None);
     }
-    let tag = root["tag_name"].as_str().context("ungültige Antwort: tag_name fehlt")?.to_string();
+    let tag = root["tag_name"]
+        .as_str()
+        .context("ungültige Antwort: tag_name fehlt")?
+        .to_string();
     let current = parse_version(current).context("eigene Version nicht lesbar")?;
     if parse_version(&tag).is_none_or(|v| v <= current) {
         return Ok(None);
     }
     let zip = package_name(&tag);
-    let assets = root["assets"].as_array().context("ungültige Antwort: assets fehlt")?;
+    let assets = root["assets"]
+        .as_array()
+        .context("ungültige Antwort: assets fehlt")?;
     let find = |name: &str| assets.iter().find(|a| a["name"].as_str() == Some(name));
     let (Some(package), Some(checksum)) = (find(&zip), find(&format!("{zip}.sha256"))) else {
         return Ok(None);
@@ -96,17 +107,29 @@ fn agent(timeout: Option<Duration>) -> ureq::Agent {
 fn get(agent: &ureq::Agent, url: &str) -> Result<ureq::http::Response<ureq::Body>> {
     let response = agent.get(url).call().context("Verbindung fehlgeschlagen")?;
     if !response.status().is_success() {
-        bail!("Der Server antwortete mit Status {}.", response.status().as_u16());
+        bail!(
+            "Der Server antwortete mit Status {}.",
+            response.status().as_u16()
+        );
     }
     Ok(response)
 }
 
 /// Sucht auf GitHub nach einer neueren Version; ohne Release ergibt sich `None`.
 pub fn search(current: &str) -> Result<Option<Info>> {
-    let mut response = agent(Some(SEARCH_TIMEOUT)).get(API_URL).call().context("Verbindung fehlgeschlagen")?;
+    let mut response = agent(Some(SEARCH_TIMEOUT))
+        .get(API_URL)
+        .call()
+        .context("Verbindung fehlgeschlagen")?;
     match response.status().as_u16() {
         404 => Ok(None),
-        200..300 => read_release(&response.body_mut().read_to_string().context("Antwort nicht lesbar")?, current),
+        200..300 => read_release(
+            &response
+                .body_mut()
+                .read_to_string()
+                .context("Antwort nicht lesbar")?,
+            current,
+        ),
         s => bail!("GitHub antwortete mit Status {s}."),
     }
 }
@@ -121,13 +144,19 @@ pub fn download_dir() -> PathBuf {
 }
 
 pub fn sha256_hex(data: &[u8]) -> String {
-    Sha256::digest(data).iter().map(|b| format!("{b:02X}")).collect()
+    Sha256::digest(data)
+        .iter()
+        .map(|b| format!("{b:02X}"))
+        .collect()
 }
 
 /// Lädt und prüft das Paket und liefert den entpackten Ordner. `progress` in Prozent.
 pub fn download(info: &Info, dir: &Path, progress: &AtomicU64) -> Result<PathBuf> {
     let agent = agent(None);
-    let text = get(&agent, &info.checksum_url)?.body_mut().read_to_string().context("Prüfsumme nicht lesbar")?;
+    let text = get(&agent, &info.checksum_url)?
+        .body_mut()
+        .read_to_string()
+        .context("Prüfsumme nicht lesbar")?;
     let expected = text.split_whitespace().next().unwrap_or("").to_string();
     if expected.len() != CHECKSUM_LENGTH {
         bail!("Die Prüfsummendatei des Updates ist ungültig.");
@@ -162,10 +191,13 @@ pub fn download(info: &Info, dir: &Path, progress: &AtomicU64) -> Result<PathBuf
 
 /// Entpackt das Paket; Pfade außerhalb des Zielordners werden abgelehnt.
 fn unpack(data: &[u8], target: &Path) -> Result<()> {
-    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(data)).context("Das Update-Paket ist ungültig.")?;
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(data))
+        .context("Das Update-Paket ist ungültig.")?;
     fs::create_dir_all(target)?;
     for i in 0..archive.len() {
-        let mut entry = archive.by_index(i).context("Das Update-Paket ist ungültig.")?;
+        let mut entry = archive
+            .by_index(i)
+            .context("Das Update-Paket ist ungültig.")?;
         let Some(relative) = entry.enclosed_name() else {
             bail!("Das Update-Paket enthält einen unzulässigen Pfad.");
         };
@@ -189,8 +221,11 @@ fn unpack(data: &[u8], target: &Path) -> Result<()> {
 
 /// Austauschbar sind nur ausgelieferte Programme, keine Entwicklungsbuilds im Zielordner von cargo.
 pub fn is_installed(exe: &Path) -> bool {
-    exe.file_name().is_some_and(|n| n.eq_ignore_ascii_case(GUI_EXE))
-        && exe.parent().is_some_and(|d| !d.join(".cargo-lock").exists())
+    exe.file_name()
+        .is_some_and(|n| n.eq_ignore_ascii_case(GUI_EXE))
+        && exe
+            .parent()
+            .is_some_and(|d| !d.join(".cargo-lock").exists())
 }
 
 /// Ersetzt die Dateien im Zielordner durch die des Pakets (nur oberste Ebene).
@@ -201,7 +236,8 @@ pub fn apply(source: &Path, target: &Path) -> Result<()> {
     }
     let backup = target.join(BACKUP_DIR);
     if backup.exists() {
-        fs::remove_dir_all(&backup).context("alte Sicherung nicht löschbar (läuft die alte Version noch?)")?;
+        fs::remove_dir_all(&backup)
+            .context("alte Sicherung nicht löschbar (läuft die alte Version noch?)")?;
     }
     fs::create_dir_all(&backup).context("Programmordner ist nicht beschreibbar")?;
     let mut saved: Vec<(PathBuf, PathBuf)> = Vec::new();
@@ -209,11 +245,14 @@ pub fn apply(source: &Path, target: &Path) -> Result<()> {
     let result = (|| -> Result<()> {
         for entry in fs::read_dir(source)? {
             let new = entry?.path();
-            let Some(name) = new.file_name().filter(|_| new.is_file()) else { continue };
+            let Some(name) = new.file_name().filter(|_| new.is_file()) else {
+                continue;
+            };
             let old = target.join(name);
             if old.exists() {
                 let copy = backup.join(name);
-                fs::rename(&old, &copy).with_context(|| format!("{} nicht verschiebbar", old.display()))?;
+                fs::rename(&old, &copy)
+                    .with_context(|| format!("{} nicht verschiebbar", old.display()))?;
                 saved.push((old.clone(), copy));
             }
             copied.push(old.clone());
@@ -252,12 +291,33 @@ mod tests {
         let json = release("v1.2.3", URL, 100);
         assert_eq!(read_release(&json, "0.3.0").unwrap().unwrap().tag, "v1.2.3");
         assert!(read_release(&json, "1.2.3").unwrap().is_none());
-        assert!(read_release(&release("v1.10.0", URL, 100), "1.9.9").unwrap().is_some());
-        assert!(read_release(&json.replace("\"draft\":false", "\"draft\":true"), "0.1.0").unwrap().is_none());
-        for url in ["http://github.com/x.zip", "https://github.com.evil.example/x", "https://github.com@evil.example/x"] {
-            assert!(read_release(&release("v1.2.3", url, 100), "0.1.0").unwrap().is_none(), "{url}");
+        assert!(
+            read_release(&release("v1.10.0", URL, 100), "1.9.9")
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            read_release(&json.replace("\"draft\":false", "\"draft\":true"), "0.1.0")
+                .unwrap()
+                .is_none()
+        );
+        for url in [
+            "http://github.com/x.zip",
+            "https://github.com.evil.example/x",
+            "https://github.com@evil.example/x",
+        ] {
+            assert!(
+                read_release(&release("v1.2.3", url, 100), "0.1.0")
+                    .unwrap()
+                    .is_none(),
+                "{url}"
+            );
         }
-        assert!(read_release(&release("v1.2.3", URL, 0), "0.1.0").unwrap().is_none());
+        assert!(
+            read_release(&release("v1.2.3", URL, 0), "0.1.0")
+                .unwrap()
+                .is_none()
+        );
         assert!(read_release("kein json", "0.1.0").is_err());
     }
 
@@ -279,8 +339,14 @@ mod tests {
         fs::write(old.join("eigene.txt"), "bleibt").unwrap();
         apply(&new, &old).unwrap();
         assert_eq!(fs::read_to_string(old.join(GUI_EXE)).unwrap(), "neu");
-        assert_eq!(fs::read_to_string(old.join(BACKUP_DIR).join(GUI_EXE)).unwrap(), "alt");
-        assert_eq!(fs::read_to_string(old.join("eigene.txt")).unwrap(), "bleibt");
+        assert_eq!(
+            fs::read_to_string(old.join(BACKUP_DIR).join(GUI_EXE)).unwrap(),
+            "alt"
+        );
+        assert_eq!(
+            fs::read_to_string(old.join("eigene.txt")).unwrap(),
+            "bleibt"
+        );
         assert!(apply(&root.join("leer"), &old).is_err());
         let _ = fs::remove_dir_all(root);
     }

@@ -58,7 +58,10 @@ pub struct Files {
 
 /// Leitet die drei Dateinamen aus einem beliebigen davon oder einem Basisnamen ab.
 pub fn files(path: &Path) -> Files {
-    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
     let lower = name.to_lowercase();
     let mut base = name.as_str();
     for suffix in ["-protokoll.csv", "-kor.csv", ".csv", ".kor"] {
@@ -76,7 +79,16 @@ pub fn files(path: &Path) -> Files {
 
 /// Punktnummer und Code ohne Leer- und Trennzeichen (das .kor-Format trennt mit Leerzeichen).
 pub fn clean(s: &str) -> String {
-    s.trim().chars().map(|c| if c.is_whitespace() || c == ';' || c == '"' { '_' } else { c }).collect()
+    s.trim()
+        .chars()
+        .map(|c| {
+            if c.is_whitespace() || c == ';' || c == '"' {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect()
 }
 
 fn read_text(path: &Path) -> Result<Option<String>> {
@@ -136,7 +148,10 @@ impl Table {
     fn parse(text: &str) -> Result<Table> {
         let lines: Vec<String> = text.lines().map(str::to_string).collect();
         let is_header = |l: &String| split(l).iter().any(|f| f.eq_ignore_ascii_case("PunktNr"));
-        let header = lines.iter().position(is_header).context("keine Kopfzeile mit PunktNr gefunden")?;
+        let header = lines
+            .iter()
+            .position(is_header)
+            .context("keine Kopfzeile mit PunktNr gefunden")?;
         let columns = split(&lines[header]);
         for k in &KERN[..3] {
             if !columns.iter().any(|c| c.eq_ignore_ascii_case(k)) {
@@ -153,21 +168,33 @@ impl Table {
                 data.push(i);
             }
         }
-        Ok(Table { lines, header, columns, data })
+        Ok(Table {
+            lines,
+            header,
+            columns,
+            data,
+        })
     }
 
     fn column(&self, name: &str) -> Option<usize> {
-        self.columns.iter().position(|c| c.eq_ignore_ascii_case(name))
+        self.columns
+            .iter()
+            .position(|c| c.eq_ignore_ascii_case(name))
     }
 
     fn cell(&self, fields: &[String], name: &str) -> String {
-        self.column(name).and_then(|i| fields.get(i)).cloned().unwrap_or_default()
+        self.column(name)
+            .and_then(|i| fields.get(i))
+            .cloned()
+            .unwrap_or_default()
     }
 
     fn meta(&self, key: &str) -> Option<String> {
         self.lines[..self.header].iter().find_map(|l| {
             let (k, v) = l.split_once(':')?;
-            k.trim().eq_ignore_ascii_case(key).then(|| v.trim().trim_end_matches([';', ',']).to_string())
+            k.trim()
+                .eq_ignore_ascii_case(key)
+                .then(|| v.trim().trim_end_matches([';', ',']).to_string())
         })
     }
 
@@ -209,9 +236,13 @@ fn kor_points(text: &str) -> Vec<Stored> {
 pub fn load(path: &Path) -> Result<Vec<Stored>> {
     let f = files(path);
     if let Some(t) = read_text(&f.csv)? {
-        return Ok(Table::parse(&t).with_context(|| f.csv.display().to_string())?.points());
+        return Ok(Table::parse(&t)
+            .with_context(|| f.csv.display().to_string())?
+            .points());
     }
-    Ok(read_text(&f.kor)?.map(|t| kor_points(&t)).unwrap_or_default())
+    Ok(read_text(&f.kor)?
+        .map(|t| kor_points(&t))
+        .unwrap_or_default())
 }
 
 fn fixed(v: f64) -> String {
@@ -219,7 +250,9 @@ fn fixed(v: f64) -> String {
 }
 
 fn kor_line(nr: &str, x: &str, y: &str, z: &str, code: &str) -> String {
-    format!("{nr:<7} {x:>15} {y:>15} {z:>10}    {code}").trim_end().to_string()
+    format!("{nr:<7} {x:>15} {y:>15} {z:>10}    {code}")
+        .trim_end()
+        .to_string()
 }
 
 fn crlf(lines: &[String]) -> String {
@@ -242,12 +275,22 @@ fn new_csv(meta: &Meta, existing: &[Stored]) -> Vec<String> {
         "# DATENTYP".to_string(),
         "Koordinaten".to_string(),
         "# DATEN".to_string(),
-        KERN.iter().chain(&ZUSATZ).copied().collect::<Vec<_>>().join(";"),
+        KERN.iter()
+            .chain(&ZUSATZ)
+            .copied()
+            .collect::<Vec<_>>()
+            .join(";"),
     ];
     // Punkte einer allein vorhandenen .kor-Datei übernehmen
     for p in existing {
         let z = p.z.map(fixed).unwrap_or_default();
-        lines.push(join(&[p.nr.clone(), fixed(p.x), fixed(p.y), z, p.code.clone()]));
+        lines.push(join(&[
+            p.nr.clone(),
+            fixed(p.x),
+            fixed(p.y),
+            z,
+            p.code.clone(),
+        ]));
     }
     lines
 }
@@ -258,7 +301,12 @@ fn write_atomic(path: &Path, text: &str) -> Result<()> {
     tmp.push(".tmp");
     let tmp = PathBuf::from(tmp);
     fs::write(&tmp, text).with_context(|| format!("{} nicht schreibbar", tmp.display()))?;
-    fs::rename(&tmp, path).with_context(|| format!("{} nicht ersetzbar (in anderem Programm geöffnet?)", path.display()))
+    fs::rename(&tmp, path).with_context(|| {
+        format!(
+            "{} nicht ersetzbar (in anderem Programm geöffnet?)",
+            path.display()
+        )
+    })
 }
 
 /// Speichert den Punkt in beide Koordinatendateien und das Protokoll.
@@ -276,15 +324,23 @@ pub fn save(path: &Path, meta: &Meta, point: &Point, replace: bool) -> Result<()
     let kor_old = read_text(&f.kor)?;
     let mut lines = match read_text(&f.csv)? {
         Some(t) => t.lines().map(str::to_string).collect(),
-        None => new_csv(meta, &kor_old.as_deref().map(kor_points).unwrap_or_default()),
+        None => new_csv(
+            meta,
+            &kor_old.as_deref().map(kor_points).unwrap_or_default(),
+        ),
     };
     let table = Table::parse(&lines.join("\n")).with_context(|| f.csv.display().to_string())?;
 
     // Bezugssysteme dürfen sich innerhalb einer Datei nicht mischen
-    for (key, new) in [("Koordinatensystem", &meta.coord_system), ("Hoehensystem", &meta.height_system)] {
+    for (key, new) in [
+        ("Koordinatensystem", &meta.coord_system),
+        ("Hoehensystem", &meta.height_system),
+    ] {
         if let Some(old) = table.meta(key).filter(|v| !v.is_empty()) {
             if !old.eq_ignore_ascii_case(new) {
-                bail!("{key} der Datei ist „{old}“, die Messung liefert „{new}“. Bitte andere Datei wählen.");
+                bail!(
+                    "{key} der Datei ist „{old}“, die Messung liefert „{new}“. Bitte andere Datei wählen."
+                );
             }
         }
     }
@@ -294,7 +350,11 @@ pub fn save(path: &Path, meta: &Meta, point: &Point, replace: bool) -> Result<()
         }
     }
 
-    let existing = table.data.iter().copied().find(|&i| table.cell(&split(&lines[i]), "PunktNr").eq_ignore_ascii_case(&nr));
+    let existing = table.data.iter().copied().find(|&i| {
+        table
+            .cell(&split(&lines[i]), "PunktNr")
+            .eq_ignore_ascii_case(&nr)
+    });
     if existing.is_some() && !replace {
         bail!("Punktnummer {nr} ist bereits vorhanden");
     }
@@ -324,16 +384,26 @@ pub fn save(path: &Path, meta: &Meta, point: &Point, replace: bool) -> Result<()
         }
     }
 
-    let new_line = kor_line(&nr, &fixed(point.x), &fixed(point.y), &fixed(point.z), &code);
+    let new_line = kor_line(
+        &nr,
+        &fixed(point.x),
+        &fixed(point.y),
+        &fixed(point.z),
+        &code,
+    );
     let kor: Vec<String> = match kor_old {
         Some(t) => {
             let mut kor: Vec<String> = t.lines().map(str::to_string).collect();
             let found = kor.iter().position(|l| {
                 !l.trim_start().starts_with(['%', '#', ';'])
-                    && l.split_whitespace().next().is_some_and(|n| n.eq_ignore_ascii_case(&nr))
+                    && l.split_whitespace()
+                        .next()
+                        .is_some_and(|n| n.eq_ignore_ascii_case(&nr))
             });
             match found {
-                Some(_) if !replace => bail!("Punktnummer {nr} ist bereits in der .kor-Datei vorhanden"),
+                Some(_) if !replace => {
+                    bail!("Punktnummer {nr} ist bereits in der .kor-Datei vorhanden")
+                }
                 Some(i) => kor[i] = new_line,
                 None => kor.push(new_line),
             }
@@ -343,7 +413,15 @@ pub fn save(path: &Path, meta: &Meta, point: &Point, replace: bool) -> Result<()
         None => Table::parse(&lines.join("\n"))?
             .points()
             .iter()
-            .map(|p| kor_line(&p.nr, &fixed(p.x), &fixed(p.y), &fixed(p.z.unwrap_or(0.0)), &p.code))
+            .map(|p| {
+                kor_line(
+                    &p.nr,
+                    &fixed(p.x),
+                    &fixed(p.y),
+                    &fixed(p.z.unwrap_or(0.0)),
+                    &p.code,
+                )
+            })
             .collect(),
     };
 
@@ -354,7 +432,17 @@ pub fn save(path: &Path, meta: &Meta, point: &Point, replace: bool) -> Result<()
 }
 
 fn append_protocol(path: &Path, point: &Point, nr: &str, replaced: bool) -> Result<()> {
-    let mut head = vec!["PunktNr".to_string(), "X".into(), "Y".into(), "Z".into(), "Code".into(), "Bemerkung".into(), "Quelle".into(), "Zeitstempel".into(), "Ersetzt".into()];
+    let mut head = vec![
+        "PunktNr".to_string(),
+        "X".into(),
+        "Y".into(),
+        "Z".into(),
+        "Code".into(),
+        "Bemerkung".into(),
+        "Quelle".into(),
+        "Zeitstempel".into(),
+        "Ersetzt".into(),
+    ];
     let mut row = vec![
         nr.to_string(),
         fixed(point.x),
@@ -375,7 +463,12 @@ fn append_protocol(path: &Path, point: &Point, nr: &str, replaced: bool) -> Resu
         .create(true)
         .append(true)
         .open(path)
-        .with_context(|| format!("{} nicht schreibbar (in anderem Programm geöffnet?)", path.display()))?;
+        .with_context(|| {
+            format!(
+                "{} nicht schreibbar (in anderem Programm geöffnet?)",
+                path.display()
+            )
+        })?;
     if new {
         write!(file, "{}\r\n", join(&head))?;
     }
@@ -395,11 +488,27 @@ mod tests {
     }
 
     fn meta() -> Meta {
-        Meta { project: "Test".into(), operator: String::new(), date: "2026-11-26".into(), coord_system: "ETRS89/UTM32".into(), height_system: "DHHN2016".into() }
+        Meta {
+            project: "Test".into(),
+            operator: String::new(),
+            date: "2026-11-26".into(),
+            coord_system: "ETRS89/UTM32".into(),
+            height_system: "DHHN2016".into(),
+        }
     }
 
     fn point(nr: &str, x: f64) -> Point {
-        Point { nr: nr.into(), x, y: 5_416_086.479, z: 323.439, code: "030".into(), remark: String::new(), source: "GNSS".into(), timestamp: "2026-11-26T12:00:00+01:00".into(), protocol: vec![("Epochen", "30".into())] }
+        Point {
+            nr: nr.into(),
+            x,
+            y: 5_416_086.479,
+            z: 323.439,
+            code: "030".into(),
+            remark: String::new(),
+            source: "GNSS".into(),
+            timestamp: "2026-11-26T12:00:00+01:00".into(),
+            protocol: vec![("Epochen", "30".into())],
+        }
     }
 
     #[test]
@@ -421,13 +530,23 @@ mod tests {
         let f = files(&base);
         let kor = fs::read_to_string(&f.kor).unwrap();
         assert_eq!(kor.lines().count(), 2);
-        assert_eq!(kor.lines().nth(1).unwrap().split_whitespace().collect::<Vec<_>>(), ["2", "790085.000", "5416086.479", "323.439", "030"]);
+        assert_eq!(
+            kor.lines()
+                .nth(1)
+                .unwrap()
+                .split_whitespace()
+                .collect::<Vec<_>>(),
+            ["2", "790085.000", "5416086.479", "323.439", "030"]
+        );
         let p = load(&base).unwrap();
         assert_eq!(p.len(), 2);
         assert_eq!(p[1].x, 790_085.0);
         assert_eq!(fs::read_to_string(&f.protocol).unwrap().lines().count(), 4);
         // anderes Höhensystem wird abgewiesen
-        let other = Meta { height_system: "ellipsoidisch GRS80".into(), ..meta() };
+        let other = Meta {
+            height_system: "ellipsoidisch GRS80".into(),
+            ..meta()
+        };
         assert!(save(&base, &other, &point("3", 790_000.0), false).is_err());
         // Zonenkennzahl darf nicht gemischt werden
         assert!(save(&base, &meta(), &point("3", 32_790_000.0), false).is_err());
@@ -446,7 +565,13 @@ mod tests {
         assert_eq!(l[7], "1; 790071.472; 5416086.479; 323.439; 030");
         assert_eq!(l[8], "2;790084.634;5416086.479;323.439;030");
         assert_eq!(l[9], "# STATIONIERUNG");
-        assert_eq!(fs::read_to_string(d.join("Alt.kor")).unwrap().lines().count(), 2);
+        assert_eq!(
+            fs::read_to_string(d.join("Alt.kor"))
+                .unwrap()
+                .lines()
+                .count(),
+            2
+        );
         let _ = fs::remove_dir_all(d);
     }
 }

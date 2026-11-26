@@ -21,7 +21,9 @@ fn r4(p: &[u8], o: usize) -> f64 {
     f32::from_bits(u4(p, o)) as f64
 }
 fn text(p: &[u8]) -> String {
-    String::from_utf8_lossy(p).trim_end_matches('\0').to_string()
+    String::from_utf8_lossy(p)
+        .trim_end_matches('\0')
+        .to_string()
 }
 
 #[derive(Debug, Clone, Default)]
@@ -162,18 +164,34 @@ pub enum Msg {
     HpPos(HpPos),
     Cov(Cov),
     Dop(Dop),
-    Sat { itow: u32, sats: Vec<Sat> },
+    Sat {
+        itow: u32,
+        sats: Vec<Sat>,
+    },
     Sig(Vec<Signal>),
     Orb(Vec<Orbit>),
     TimeGps(TimeGps),
     TimeUtc(TimeUtc),
     TimeLs(TimeLs),
     /// Zeit bis zum ersten Fix [s] und Laufzeit [s]
-    Status { ttff_s: f64, uptime_s: f64 },
+    Status {
+        ttff_s: f64,
+        uptime_s: f64,
+    },
     RtcmUse(RtcmUse),
     Rf(Vec<RfBlock>),
-    Version { software: String, hardware: String, extensions: Vec<String> },
-    Ack { class: u8, id: u8, ok: bool },
+    /// Navigationsdaten-Unterrahmen: GNSS, Satellit, Datenworte
+    Sfrbx { gnss: u8, sv: u8, words: Vec<u32> },
+    Version {
+        software: String,
+        hardware: String,
+        extensions: Vec<String>,
+    },
+    Ack {
+        class: u8,
+        id: u8,
+        ok: bool,
+    },
     ValGet(Vec<(u32, u64)>),
 }
 
@@ -197,6 +215,7 @@ pub fn name(class: u8, id: u8) -> String {
         (0x06, 0x8B) => "CFG-VALGET",
         (0x0A, 0x04) => "MON-VER",
         (0x0A, 0x38) => "MON-RF",
+        (0x02, 0x13) => "RXM-SFRBX",
         _ => return format!("UBX {class:02X}-{id:02X}"),
     };
     n.to_string()
@@ -253,7 +272,13 @@ pub fn decode(class: u8, id: u8, p: &[u8]) -> Option<Msg> {
         (0x01, 0x04) => {
             need(18)?;
             let d = |o| u2(p, o) as f64 * 0.01;
-            Msg::Dop(Dop { g: d(4), p: d(6), t: d(8), v: d(10), h: d(12) })
+            Msg::Dop(Dop {
+                g: d(4),
+                p: d(6),
+                t: d(8),
+                v: d(10),
+                h: d(12),
+            })
         }
         (0x01, 0x35) => {
             need(8)?;
@@ -276,13 +301,22 @@ pub fn decode(class: u8, id: u8, p: &[u8]) -> Option<Msg> {
                     }
                 })
                 .collect();
-            Msg::Sat { itow: u4(p, 0), sats }
+            Msg::Sat {
+                itow: u4(p, 0),
+                sats,
+            }
         }
         (0x01, 0x43) => {
             need(8)?;
             Msg::Sig(
                 blocks(p, 8, 16, p[5] as usize)
-                    .map(|b| Signal { gnss: b[0], sv: b[1], sig: b[2], cno: b[6], used: u2(b, 10) & 0x38 != 0 })
+                    .map(|b| Signal {
+                        gnss: b[0],
+                        sv: b[1],
+                        sig: b[2],
+                        cno: b[6],
+                        used: u2(b, 10) & 0x38 != 0,
+                    })
                     .collect(),
             )
         }
@@ -290,7 +324,11 @@ pub fn decode(class: u8, id: u8, p: &[u8]) -> Option<Msg> {
             need(8)?;
             Msg::Orb(
                 blocks(p, 8, 6, p[5] as usize)
-                    .map(|b| Orbit { gnss: b[0], sv: b[1], visibility: (b[2] >> 2) & 0x03 })
+                    .map(|b| Orbit {
+                        gnss: b[0],
+                        sv: b[1],
+                        visibility: (b[2] >> 2) & 0x03,
+                    })
                     .collect(),
             )
         }
@@ -333,17 +371,34 @@ pub fn decode(class: u8, id: u8, p: &[u8]) -> Option<Msg> {
         }
         (0x01, 0x03) => {
             need(16)?;
-            Msg::Status { ttff_s: u4(p, 8) as f64 * 1e-3, uptime_s: u4(p, 12) as f64 * 1e-3 }
+            Msg::Status {
+                ttff_s: u4(p, 8) as f64 * 1e-3,
+                uptime_s: u4(p, 12) as f64 * 1e-3,
+            }
         }
         (0x02, 0x32) => {
             need(8)?;
-            Msg::RtcmUse(RtcmUse { crc_failed: p[1] & 0x01 != 0, used: (p[1] >> 1) & 0x03, msg_type: u2(p, 6) })
+            Msg::RtcmUse(RtcmUse {
+                crc_failed: p[1] & 0x01 != 0,
+                used: (p[1] >> 1) & 0x03,
+                msg_type: u2(p, 6),
+            })
+        }
+        (0x02, 0x13) => {
+            need(8)?;
+            let words = p[8..].chunks_exact(4).take(usize::from(p[4])).map(|w| u4(w, 0)).collect();
+            Msg::Sfrbx { gnss: p[0], sv: p[1], words }
         }
         (0x0A, 0x38) => {
             need(4)?;
             Msg::Rf(
                 blocks(p, 4, 24, p[1] as usize)
-                    .map(|b| RfBlock { block: b[0], jamming: b[1] & 0x03, antenna: b[2], cw_indicator: b[16] })
+                    .map(|b| RfBlock {
+                        block: b[0],
+                        jamming: b[1] & 0x03,
+                        antenna: b[2],
+                        cw_indicator: b[16],
+                    })
                     .collect(),
             )
         }
@@ -357,7 +412,11 @@ pub fn decode(class: u8, id: u8, p: &[u8]) -> Option<Msg> {
         }
         (0x05, 0x00) | (0x05, 0x01) => {
             need(2)?;
-            Msg::Ack { class: p[0], id: p[1], ok: id == 0x01 }
+            Msg::Ack {
+                class: p[0],
+                id: p[1],
+                ok: id == 0x01,
+            }
         }
         // Antwort auf CFG-VALGET (Version 1)
         (0x06, 0x8B) => {
@@ -396,7 +455,9 @@ mod tests {
         p[24] = 67;
         p[25] = (-5i8) as u8;
         p[26] = 3;
-        let Some(Msg::HpPos(h)) = decode(0x01, 0x14, &p) else { panic!() };
+        let Some(Msg::HpPos(h)) = decode(0x01, 0x14, &p) else {
+            panic!()
+        };
         assert!((h.lon - 12.961_234_567).abs() < 1e-12);
         assert!((h.lat - 48.831_234_495).abs() < 1e-12);
         assert!((h.height - 361.4383).abs() < 1e-9);
@@ -407,7 +468,9 @@ mod tests {
         let mut p = vec![0, 0, 0, 0, 1, 1, 0, 0];
         p.extend([2, 11, 44, 35, 0x2C, 0x01, 0, 0]);
         p.extend((0x0002_000Fu32).to_le_bytes());
-        let Some(Msg::Sat { sats, .. }) = decode(0x01, 0x35, &p) else { panic!() };
+        let Some(Msg::Sat { sats, .. }) = decode(0x01, 0x35, &p) else {
+            panic!()
+        };
         assert_eq!(sats[0].elev, Some(35.0));
         assert_eq!(sats[0].azim, 300.0);
         assert!(sats[0].used && sats[0].rtcm_used);

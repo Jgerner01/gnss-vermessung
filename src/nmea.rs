@@ -1,7 +1,7 @@
 //! Minimal NMEA 0183 parser for GGA and GST (sufficient for RTK surveying).
 //! Enable CFG-NMEA-HIGHPREC on the ZED-F9P, otherwise lat/lon are truncated to ~1 cm.
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FixQuality {
@@ -154,7 +154,9 @@ mod tests {
 
     #[test]
     fn gga_highprec() {
-        let s = with_cs("GNGGA,101530.00,4848.1234567,N,01248.7654321,E,4,24,0.55,320.123,M,47.456,M,1.0,0000");
+        let s = with_cs(
+            "GNGGA,101530.00,4848.1234567,N,01248.7654321,E,4,24,0.55,320.123,M,47.456,M,1.0,0000",
+        );
         match parse(&s).unwrap() {
             Sentence::Gga(g) => {
                 assert_eq!(g.quality, FixQuality::RtkFixed);

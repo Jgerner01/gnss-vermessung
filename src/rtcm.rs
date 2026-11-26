@@ -25,14 +25,20 @@ pub struct RtcmScanner {
     pub counts: BTreeMap<u16, u64>,
     pub bytes: u64,
     pub crc_errors: u64,
-    /// Position der Referenzstation (ECEF) aus 1005/1006
-    pub station: Option<[f64; 3]>,
     pub last_seen: BTreeMap<u16, std::time::Instant>,
 }
 
 impl RtcmScanner {
     /// Feed raw bytes; returns message types of complete, CRC-valid frames.
     pub fn feed(&mut self, data: &[u8]) -> Vec<u16> {
+        self.feed_frames(data)
+            .iter()
+            .map(|p| (u16::from(p[0]) << 4) | u16::from(p[1] >> 4))
+            .collect()
+    }
+
+    /// Feed raw bytes; returns the payloads of complete, CRC-valid frames.
+    pub fn feed_frames(&mut self, data: &[u8]) -> Vec<Vec<u8>> {
         self.bytes += data.len() as u64;
         self.buf.extend_from_slice(data);
         let mut out = Vec::new();
@@ -61,11 +67,8 @@ impl RtcmScanner {
             if crc24q(&self.buf[..3 + len]) == crc && len >= 2 {
                 let mt = ((self.buf[3] as u16) << 4) | (self.buf[4] as u16 >> 4);
                 *self.counts.entry(mt).or_default() += 1;
-                out.push(mt);
+                out.push(self.buf[3..3 + len].to_vec());
                 self.last_seen.insert(mt, std::time::Instant::now());
-                if mt == 1005 || mt == 1006 {
-                    self.station = station_position(&self.buf[3..3 + len]);
-                }
                 self.buf.drain(..total);
             } else {
                 self.crc_errors += 1;
@@ -82,27 +85,6 @@ impl RtcmScanner {
             .collect::<Vec<_>>()
             .join(" ")
     }
-}
-
-/// Liest `len` Bits ab Bitposition `pos` (höchstwertiges Bit zuerst).
-fn bits(d: &[u8], pos: usize, len: usize) -> Option<u64> {
-    (pos..pos + len).try_fold(0u64, |v, i| {
-        let byte = *d.get(i / 8)?;
-        Some((v << 1) | u64::from((byte >> (7 - i % 8)) & 1))
-    })
-}
-
-/// ECEF-Koordinaten [m] der Referenzstation aus den Nutzdaten von 1005/1006.
-pub fn station_position(payload: &[u8]) -> Option<[f64; 3]> {
-    const COORD_BITS: usize = 38;
-    const LSB_M: f64 = 0.0001;
-    let mut out = [0.0; 3];
-    for (v, pos) in out.iter_mut().zip([34usize, 74, 114]) {
-        let raw = bits(payload, pos, COORD_BITS)? as i64;
-        let signed = (raw << (64 - COORD_BITS)) >> (64 - COORD_BITS);
-        *v = signed as f64 * LSB_M;
-    }
-    Some(out)
 }
 
 #[cfg(test)]

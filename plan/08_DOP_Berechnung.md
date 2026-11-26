@@ -57,6 +57,19 @@ Zur Wahl stehen „gemeinsame Uhr“ und „Uhr je System“; die Anzeige nennt 
 Zeigerinstrument mit gleitendem Zeiger und Bewertungszonen sowie drehende Himmelskuppel mit den
 verwendeten Satelliten (Quelle: `view_dop_anim.rs`).
 
+Zuschaltbare Pyramiden (Spitze beim Empfänger, vier Satelliten als Grundfläche), ausgewählt nach
+den Schnittwinkeln für die Lage:
+
+- **maximal** (hellgrün, theoretisch): vier Satelliten im Abstand von 90° Azimut auf gleicher
+  Elevation; einstellbar, Vorgabe 35,3° (größtes Pyramidenvolumen, tan² e = 1/2)
+- **aktuell** (rot): die vier verwendeten Satelliten mit dem größten kleinsten Azimutabstand,
+  bei Gleichstand die kleinere Lage-Kennzahl
+
+Lage-Kennzahl: DOP nur der beiden Lagekomponenten, √Spur((AᵀA)⁻¹) mit Zeilen (cos E sin A, cos E cos A).
+Hinweis: Vier Satelliten auf gleicher Elevation ergeben keinen GDOP, weil sich Höhe und Uhr nicht
+trennen lassen. Für den GDOP ist ein Satellit nahe dem Zenit nötig; die Pyramiden zeigen bewusst nur
+die Lage-Geometrie.
+
 ## Grafik
 
 Verlauf von GDOP, PDOP, HDOP, VDOP über der Zeit, hinterlegt mit den Bewertungsbereichen.

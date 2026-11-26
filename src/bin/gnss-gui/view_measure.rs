@@ -51,51 +51,103 @@ fn scatter(ui: &mut Ui, m: &Measurement) {
     let c = resp.rect.center();
     let grid = ui.visuals().weak_text_color();
     let n = m.accepted.len().max(1) as f64;
-    let me = m.accepted.iter().map(|a| a.0.east - m.accepted[0].0.east).sum::<f64>() / n;
-    let mn = m.accepted.iter().map(|a| a.0.north - m.accepted[0].0.north).sum::<f64>() / n;
+    let me = m
+        .accepted
+        .iter()
+        .map(|a| a.0.east - m.accepted[0].0.east)
+        .sum::<f64>()
+        / n;
+    let mn = m
+        .accepted
+        .iter()
+        .map(|a| a.0.north - m.accepted[0].0.north)
+        .sum::<f64>()
+        / n;
     let d: Vec<(f64, f64)> = m
         .accepted
         .iter()
-        .map(|a| ((a.0.east - m.accepted[0].0.east - me) * 1e3, (a.0.north - m.accepted[0].0.north - mn) * 1e3))
+        .map(|a| {
+            (
+                (a.0.east - m.accepted[0].0.east - me) * 1e3,
+                (a.0.north - m.accepted[0].0.north - mn) * 1e3,
+            )
+        })
         .collect();
     let max = d.iter().map(|p| p.0.hypot(p.1)).fold(0.0, f64::max);
-    let range = [5.0, 10.0, 20.0, 50.0, 100.0, 500.0].into_iter().find(|r| *r >= max).unwrap_or(max.max(1.0));
+    let range = [5.0, 10.0, 20.0, 50.0, 100.0, 500.0]
+        .into_iter()
+        .find(|r| *r >= max)
+        .unwrap_or(max.max(1.0));
     let r = size / 2.0 - 8.0;
     for f in [0.5, 1.0] {
         painter.circle_stroke(c, r * f, Stroke::new(0.5, grid));
     }
     painter.line_segment([c - vec2(r, 0.0), c + vec2(r, 0.0)], Stroke::new(0.5, grid));
     painter.line_segment([c - vec2(0.0, r), c + vec2(0.0, r)], Stroke::new(0.5, grid));
-    painter.text(resp.rect.left_top(), Align2::LEFT_TOP, format!("Außenring {range:.0} mm, N oben"), FontId::proportional(11.0), grid);
+    painter.text(
+        resp.rect.left_top(),
+        Align2::LEFT_TOP,
+        format!("Außenring {range:.0} mm, N oben"),
+        FontId::proportional(11.0),
+        grid,
+    );
     let scale = f64::from(r) / range;
     for p in d {
-        painter.circle_filled(c + vec2((p.0 * scale) as f32, (-p.1 * scale) as f32), 3.0, BLUE);
+        painter.circle_filled(
+            c + vec2((p.0 * scale) as f32, (-p.1 * scale) as f32),
+            3.0,
+            BLUE,
+        );
     }
 }
 
 /// Höhen der Epochen relativ zur ersten.
 fn height_series(ui: &mut Ui, m: &Measurement) {
-    let Some(first) = m.accepted.first() else { return };
-    let min = m.accepted.iter().map(|a| a.0.h - first.0.h).fold(0.0, f64::min);
-    let data = m.accepted.iter().map(|a| Some((a.0.h - first.0.h - min) * 1e3)).collect();
-    plot(ui, "Höhe über dem tiefsten Wert [mm]", &[("Δh", PURPLE, data)], 80.0);
+    let Some(first) = m.accepted.first() else {
+        return;
+    };
+    let min = m
+        .accepted
+        .iter()
+        .map(|a| a.0.h - first.0.h)
+        .fold(0.0, f64::min);
+    let data = m
+        .accepted
+        .iter()
+        .map(|a| Some((a.0.h - first.0.h - min) * 1e3))
+        .collect();
+    plot(
+        ui,
+        "Höhe über dem tiefsten Wert [mm]",
+        &[("Δh", PURPLE, data)],
+        80.0,
+    );
 }
 
 fn progress(ui: &mut Ui, m: &Measurement, actions: &mut Vec<Action>) {
     let by_count = m.accepted.len() as f32 / m.criteria.epochs.max(1) as f32;
-    let by_time = if m.criteria.min_seconds > 0.0 { (m.seconds() / m.criteria.min_seconds) as f32 } else { 1.0 };
-    ui.add(egui::ProgressBar::new(by_count.min(by_time).min(1.0)).text(format!(
-        "{}/{} Epochen · {:.0} s · {} verworfen",
-        m.accepted.len(),
-        m.criteria.epochs,
-        m.seconds(),
-        m.rejected_total()
-    )));
+    let by_time = if m.criteria.min_seconds > 0.0 {
+        (m.seconds() / m.criteria.min_seconds) as f32
+    } else {
+        1.0
+    };
+    ui.add(
+        egui::ProgressBar::new(by_count.min(by_time).min(1.0)).text(format!(
+            "{}/{} Epochen · {:.0} s · {} verworfen",
+            m.accepted.len(),
+            m.criteria.epochs,
+            m.seconds(),
+            m.rejected_total()
+        )),
+    );
     if let Some(r) = m.last_rejection {
         ui.colored_label(WARN, format!("letzte Epoche verworfen: {r}"));
     }
     if m.restarts > 0 {
-        ui.colored_label(WARN, format!("{} Neubeginn(e) nach Fix-Verlust", m.restarts));
+        ui.colored_label(
+            WARN,
+            format!("{} Neubeginn(e) nach Fix-Verlust", m.restarts),
+        );
     }
     if ui.button("Abbrechen (Esc)").clicked() {
         actions.push(Action::CancelMeasure);
@@ -118,22 +170,44 @@ fn result(ui: &mut Ui, p: &Pending, actions: &mut Vec<Action>) {
     ui.horizontal_top(|ui| {
         scatter(ui, &p.measurement);
         ui.vertical(|ui| {
-            table(ui, "result", &[
-                ("Rechtswert X", format!("{:.3}", p.point.x)),
-                ("Hochwert Y", format!("{:.3}", p.point.y)),
-                ("Höhe Z", format!("{:.3}", p.point.z)),
-                ("s Ost [mm]", format!("{:.1}", p.sd.0 * 1e3)),
-                ("s Nord [mm]", format!("{:.1}", p.sd.1 * 1e3)),
-                ("s Höhe [mm]", format!("{:.1}", p.sd.2 * 1e3)),
-                ("Epochen / verworfen", format!("{} / {}", p.measurement.accepted.len(), p.measurement.rejected_total())),
-                ("Dauer [s]", format!("{:.0}", p.measurement.seconds())),
-            ]);
+            table(
+                ui,
+                "result",
+                &[
+                    ("Rechtswert X", format!("{:.3}", p.point.x)),
+                    ("Hochwert Y", format!("{:.3}", p.point.y)),
+                    ("Höhe Z", format!("{:.3}", p.point.z)),
+                    ("s Ost [mm]", format!("{:.1}", p.sd.0 * 1e3)),
+                    ("s Nord [mm]", format!("{:.1}", p.sd.1 * 1e3)),
+                    ("s Höhe [mm]", format!("{:.1}", p.sd.2 * 1e3)),
+                    (
+                        "Epochen / verworfen",
+                        format!(
+                            "{} / {}",
+                            p.measurement.accepted.len(),
+                            p.measurement.rejected_total()
+                        ),
+                    ),
+                    ("Dauer [s]", format!("{:.0}", p.measurement.seconds())),
+                ],
+            );
             ui.small("Streuung innerhalb dieser Belegung, keine äußere Genauigkeit.");
             if let Some(e) = &p.existing {
                 let (dx, dy) = (p.point.x - e.x, p.point.y - e.y);
                 ui.add_space(6.0);
-                ui.colored_label(WARN, format!("Punkt {} ist bereits gespeichert. Vergleich Messung − Bestand:", e.nr));
-                ui.monospace(format!("ΔX {:+.3}  ΔY {:+.3}  Lage {:.3} m", dx, dy, dx.hypot(dy)));
+                ui.colored_label(
+                    WARN,
+                    format!(
+                        "Punkt {} ist bereits gespeichert. Vergleich Messung − Bestand:",
+                        e.nr
+                    ),
+                );
+                ui.monospace(format!(
+                    "ΔX {:+.3}  ΔY {:+.3}  Lage {:.3} m",
+                    dx,
+                    dy,
+                    dx.hypot(dy)
+                ));
                 if let Some(z) = e.z {
                     ui.monospace(format!("ΔZ {:+.3} m", p.point.z - z));
                 }
@@ -142,9 +216,15 @@ fn result(ui: &mut Ui, p: &Pending, actions: &mut Vec<Action>) {
     });
     height_series(ui, &p.measurement);
     ui.horizontal(|ui| {
-        let label = if p.existing.is_some() { "Vorhandenen Punkt ersetzen" } else { "Speichern (Enter)" };
+        let label = if p.existing.is_some() {
+            "Vorhandenen Punkt ersetzen"
+        } else {
+            "Speichern (Enter)"
+        };
         if ui.button(RichText::new(label).strong()).clicked() {
-            actions.push(Action::SavePoint { replace: p.existing.is_some() });
+            actions.push(Action::SavePoint {
+                replace: p.existing.is_some(),
+            });
         }
         if ui.button("Wiederholen").clicked() {
             actions.push(Action::RepeatPoint);
@@ -155,7 +235,14 @@ fn result(ui: &mut Ui, p: &Pending, actions: &mut Vec<Action>) {
     });
 }
 
-pub fn show(ui: &mut Ui, st: &State, v: &mut MeasureView, s: &mut Settings, connected: bool, actions: &mut Vec<Action>) {
+pub fn show(
+    ui: &mut Ui,
+    st: &State,
+    v: &mut MeasureView,
+    s: &mut Settings,
+    connected: bool,
+    actions: &mut Vec<Action>,
+) {
     egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
         let files = export::files(Path::new(&s.output));
         ui.horizontal_wrapped(|ui| {
@@ -172,6 +259,16 @@ pub fn show(ui: &mut Ui, st: &State, v: &mut MeasureView, s: &mut Settings, conn
             ui.weak(format!("parallel: {}", files.kor.file_name().unwrap_or_default().to_string_lossy()));
         });
         match s.height_mode {
+            _ if s.sapos_transform => {
+                match st.solution.as_ref().map(|sol| {
+                    let geoid_sep = st.gga.as_ref().map(|g| g.0.geoid_sep);
+                    st.ntrip.content.transform.height(sol.lat, sol.lon, geoid_sep)
+                }) {
+                    Some(Ok(c)) => ui.label(format!("Höhenbezug: DHHN2016 aus SAPOS-Transformation (ζ = {:.3} m)", c.zeta)),
+                    Some(Err(why)) => ui.colored_label(BAD, format!("Höhenbezug SAPOS nicht verfügbar: {why}")),
+                    None => ui.colored_label(WARN, "Höhenbezug SAPOS: noch keine Position"),
+                };
+            }
             HeightMode::Ellipsoidal => {
                 ui.colored_label(WARN, "Höhenbezug: ellipsoidisch (GRS80), nicht DHHN2016. Einstellung unter Konfiguration → Antenne und Höhe.");
             }

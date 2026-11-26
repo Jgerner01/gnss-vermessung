@@ -2,7 +2,9 @@
 //! Hardware: keine
 //! Autor:    Johann Gerner
 
-use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, vec2};
+use eframe::egui::{
+    self, Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, vec2,
+};
 use gnss_vermessung::config::HISTORY_CAPACITY;
 use gnss_vermessung::model::Fix;
 
@@ -47,7 +49,12 @@ pub fn opt(v: Option<f64>, decimals: usize) -> String {
 }
 
 /// Zahlenfeld, das auch ein Dezimalkomma annimmt.
-pub fn number<N: egui::emath::Numeric>(ui: &mut Ui, v: &mut N, range: std::ops::RangeInclusive<N>, speed: f64) -> egui::Response {
+pub fn number<N: egui::emath::Numeric>(
+    ui: &mut Ui,
+    v: &mut N,
+    range: std::ops::RangeInclusive<N>,
+    speed: f64,
+) -> egui::Response {
     ui.add(
         egui::DragValue::new(v)
             .range(range)
@@ -58,13 +65,17 @@ pub fn number<N: egui::emath::Numeric>(ui: &mut Ui, v: &mut N, range: std::ops::
 
 /// Zweispaltige Wertetabelle.
 pub fn table(ui: &mut Ui, id: &str, rows: &[(&str, String)]) {
-    egui::Grid::new(id).num_columns(2).striped(true).spacing([16.0, 3.0]).show(ui, |ui| {
-        for (k, v) in rows {
-            ui.label(*k);
-            ui.monospace(v);
-            ui.end_row();
-        }
-    });
+    egui::Grid::new(id)
+        .num_columns(2)
+        .striped(true)
+        .spacing([16.0, 3.0])
+        .show(ui, |ui| {
+            for (k, v) in rows {
+                ui.label(*k);
+                ui.monospace(v);
+                ui.end_row();
+            }
+        });
 }
 
 /// Verlauf mehrerer Reihen; der neueste Wert steht rechts.
@@ -88,7 +99,13 @@ pub fn plot(ui: &mut Ui, title: &str, series: &[(&str, Color32, Vec<Option<f64>>
         .filter(|v| v.is_finite())
         .fold(0.0_f64, f64::max);
     if max <= 0.0 {
-        painter.text(r.center(), Align2::CENTER_CENTER, "keine Daten", FontId::proportional(12.0), text);
+        painter.text(
+            r.center(),
+            Align2::CENTER_CENTER,
+            "keine Daten",
+            FontId::proportional(12.0),
+            text,
+        );
         return;
     }
     let top = max * 1.1;
@@ -96,7 +113,13 @@ pub fn plot(ui: &mut Ui, title: &str, series: &[(&str, Color32, Vec<Option<f64>>
         let y = r.bottom() - r.height() * i as f32 / 4.0;
         painter.hline(r.x_range(), y, Stroke::new(0.5, grid));
         let label = format!("{:.3}", top * f64::from(i) / 4.0);
-        painter.text(Pos2::new(r.left() + 3.0, y), Align2::LEFT_BOTTOM, label, FontId::proportional(10.0), text);
+        painter.text(
+            Pos2::new(r.left() + 3.0, y),
+            Align2::LEFT_BOTTOM,
+            label,
+            FontId::proportional(10.0),
+            text,
+        );
     }
     let step = r.width() / (HISTORY_CAPACITY - 1) as f32;
     for (_, color, data) in series {
@@ -104,7 +127,10 @@ pub fn plot(ui: &mut Ui, title: &str, series: &[(&str, Color32, Vec<Option<f64>>
         let mut line = Vec::new();
         for (i, v) in data.iter().enumerate() {
             match v.filter(|v| v.is_finite()) {
-                Some(v) => line.push(Pos2::new(start + step * i as f32, r.bottom() - (v / top) as f32 * r.height())),
+                Some(v) => line.push(Pos2::new(
+                    start + step * i as f32,
+                    r.bottom() - (v / top) as f32 * r.height(),
+                )),
                 None if line.len() > 1 => {
                     painter.line(std::mem::take(&mut line), Stroke::new(1.5, *color));
                 }
@@ -125,7 +151,11 @@ pub fn fix_band(ui: &mut Ui, data: &[Fix]) {
     let start = r.right() - step * data.len() as f32;
     for (i, f) in data.iter().enumerate() {
         let x = start + step * i as f32;
-        painter.rect_filled(Rect::from_min_max(Pos2::new(x, r.top()), Pos2::new(x + step + 0.5, r.bottom())), 0.0, fix_color(*f));
+        painter.rect_filled(
+            Rect::from_min_max(Pos2::new(x, r.top()), Pos2::new(x + step + 0.5, r.bottom())),
+            0.0,
+            fix_color(*f),
+        );
     }
     if let Some(p) = resp.hover_pos() {
         let i = ((p.x - start) / step) as isize;

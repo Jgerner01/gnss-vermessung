@@ -53,17 +53,24 @@ impl Updater {
             return;
         }
         self.status = Status::Searching;
-        self.run(ctx, || Answer::Searched(update::search(version::VERSION).map_err(|e| format!("{e:#}"))));
+        self.run(ctx, || {
+            Answer::Searched(update::search(version::VERSION).map_err(|e| format!("{e:#}")))
+        });
     }
 
     pub fn download(&mut self, ctx: &egui::Context) {
-        let Status::Available(info) = &self.status else { return };
+        let Status::Available(info) = &self.status else {
+            return;
+        };
         let info = info.clone();
         self.status = Status::Loading(info.clone());
         self.progress.store(0, Ordering::Relaxed);
         let progress = self.progress.clone();
         self.run(ctx, move || {
-            Answer::Downloaded(update::download(&info, &update::download_dir(), &progress).map_err(|e| format!("{e:#}")))
+            Answer::Downloaded(
+                update::download(&info, &update::download_dir(), &progress)
+                    .map_err(|e| format!("{e:#}")),
+            )
         });
     }
 
@@ -74,7 +81,10 @@ impl Updater {
         let mut hint = None;
         self.status = match (answer, std::mem::take(&mut self.status)) {
             (Answer::Searched(Ok(Some(info))), _) => {
-                hint = Some(format!("Neue Version {} verfügbar (Reiter Hilfe)", info.tag));
+                hint = Some(format!(
+                    "Neue Version {} verfügbar (Reiter Hilfe)",
+                    info.tag
+                ));
                 Status::Available(info)
             }
             (Answer::Searched(Ok(None)), _) => Status::Current,
@@ -88,7 +98,10 @@ impl Updater {
     pub fn show(&self, ui: &mut Ui, actions: &mut Vec<Action>) {
         ui.strong("Programm-Update");
         let busy = self.answers.is_some();
-        if ui.add_enabled(!busy, egui::Button::new("Nach Updates suchen")).clicked() {
+        if ui
+            .add_enabled(!busy, egui::Button::new("Nach Updates suchen"))
+            .clicked()
+        {
             actions.push(Action::SearchUpdate);
         }
         match &self.status {
@@ -100,7 +113,14 @@ impl Updater {
                 ui.colored_label(GOOD, format!("Version {} ist aktuell.", version::VERSION));
             }
             Status::Available(info) => {
-                ui.colored_label(BLUE, format!("Neue Version {} ({:.1} MB)", info.tag, info.size as f64 / 1e6));
+                ui.colored_label(
+                    BLUE,
+                    format!(
+                        "Neue Version {} ({:.1} MB)",
+                        info.tag,
+                        info.size as f64 / 1e6
+                    ),
+                );
                 ui.label(&info.notes);
                 if ui.button("Herunterladen").clicked() {
                     actions.push(Action::DownloadUpdate);
@@ -108,8 +128,12 @@ impl Updater {
             }
             Status::Loading(info) => {
                 let p = self.progress.load(Ordering::Relaxed);
-                ui.add(egui::ProgressBar::new(p as f32 / 100.0).text(format!("{} wird geladen: {p} %", info.tag)));
-                ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+                ui.add(
+                    egui::ProgressBar::new(p as f32 / 100.0)
+                        .text(format!("{} wird geladen: {p} %", info.tag)),
+                );
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(100));
             }
             Status::Ready(info, _) => {
                 ui.colored_label(GOOD, format!("{} ist geladen und geprüft.", info.tag));
@@ -121,6 +145,9 @@ impl Updater {
                 ui.colored_label(BAD, e);
             }
         }
-        ui.hyperlink_to("Alle Versionen auf GitHub", format!("{}/releases", version::REPOSITORY));
+        ui.hyperlink_to(
+            "Alle Versionen auf GitHub",
+            format!("{}/releases", version::REPOSITORY),
+        );
     }
 }

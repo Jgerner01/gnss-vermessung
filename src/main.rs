@@ -3,7 +3,7 @@
 mod menu;
 mod session;
 
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 use clap::{Args, Parser, Subcommand};
 use gnss_vermessung::height::{Grid, HeightModel};
 use gnss_vermessung::nmea::{Gga, Gst, Sentence};
@@ -147,42 +147,87 @@ fn main() -> Result<()> {
         Cmd::Sourcetable(n) => {
             for l in n.config().sourcetable()? {
                 let f: Vec<&str> = l.split(';').collect();
-                println!("{:<20} {:<12} {}", f.get(1).unwrap_or(&""), f.get(3).unwrap_or(&""), f.get(6).unwrap_or(&""));
+                println!(
+                    "{:<20} {:<12} {}",
+                    f.get(1).unwrap_or(&""),
+                    f.get(3).unwrap_or(&""),
+                    f.get(6).unwrap_or(&"")
+                );
             }
         }
-        Cmd::Config { serial, port, rate, save } => {
+        Cmd::Config {
+            serial,
+            port,
+            rate,
+            save,
+        } => {
             let p = match port.as_str() {
                 "usb" => ubx::Port::Usb,
                 "uart1" => ubx::Port::Uart1,
                 "uart2" => ubx::Port::Uart2,
                 _ => bail!("Port: usb | uart1 | uart2"),
             };
-            let layers = ubx::LAYER_RAM | if save { ubx::LAYER_BBR | ubx::LAYER_FLASH } else { 0 };
+            let layers = ubx::LAYER_RAM
+                | if save {
+                    ubx::LAYER_BBR | ubx::LAYER_FLASH
+                } else {
+                    0
+                };
             let mut sp = session::open_serial(&serial.device, serial.baud)?;
             sp.write_all(&ubx::survey_config(p, rate, layers))?;
             sp.flush()?;
-            println!("CFG-VALSET gesendet ({} ms, Port {port}{}).", rate, if save { ", gespeichert" } else { "" });
+            println!(
+                "CFG-VALSET gesendet ({} ms, Port {port}{}).",
+                rate,
+                if save { ", gespeichert" } else { "" }
+            );
         }
         Cmd::Utm { lat, lon } => {
             let u = geo::geo_to_utm(&geo::Geographic { lat, lon, h: 0.0 }, 32);
-            println!("E {:.3}  N {:.3}  k {:.8}  γ {:.6}°", u.east_prefixed(), u.north, u.k, u.gamma);
+            println!(
+                "E {:.3}  N {:.3}  k {:.8}  γ {:.6}°",
+                u.east_prefixed(),
+                u.north,
+                u.k,
+                u.gamma
+            );
         }
         Cmd::Monitor { serial, ntrip } => run(serial, ntrip, None)?,
-        Cmd::Survey { serial, ntrip, meas } => run(serial, ntrip, Some(meas))?,
+        Cmd::Survey {
+            serial,
+            ntrip,
+            meas,
+        } => run(serial, ntrip, Some(meas))?,
     }
     Ok(())
 }
 
 fn status_line(g: &Gga, gst: Option<&Gst>, st: &NtripStatus) -> String {
-    let u = geo::geo_to_utm(&geo::Geographic { lat: g.lat, lon: g.lon, h: 0.0 }, 32);
+    let u = geo::geo_to_utm(
+        &geo::Geographic {
+            lat: g.lat,
+            lon: g.lon,
+            h: 0.0,
+        },
+        32,
+    );
     let sig = gst
         .filter(|s| s.utc == g.utc)
-        .map(|s| format!("σ2D {:.3} σH {:.3}", s.sigma_lat.hypot(s.sigma_lon), s.sigma_alt))
+        .map(|s| {
+            format!(
+                "σ2D {:.3} σH {:.3}",
+                s.sigma_lat.hypot(s.sigma_lon),
+                s.sigma_alt
+            )
+        })
         .unwrap_or_else(|| "σ –".into());
     let corr = if st.connected {
         format!("NTRIP ok {:.0} kB", st.bytes as f64 / 1024.0)
     } else {
-        format!("NTRIP – {}", st.last_error.as_deref().unwrap_or("warte auf Position"))
+        format!(
+            "NTRIP – {}",
+            st.last_error.as_deref().unwrap_or("warte auf Position")
+        )
     };
     format!(
         "{:<9} Sat {:>2} E {:.3} N {:.3} h {:.3}  {}  Alter {}  {}",
@@ -205,7 +250,13 @@ fn run(serial: SerialArgs, ntrip: NtripArgs, meas: Option<MeasArgs>) -> Result<(
     let status = Arc::new(Mutex::new(NtripStatus::default()));
 
     session::spawn_serial_reader(port, tx.clone(), last_gga.clone());
-    session::spawn_ntrip(ntrip.config(), writer, last_gga, status.clone(), Duration::from_secs(ntrip.gga_interval));
+    session::spawn_ntrip(
+        ntrip.config(),
+        writer,
+        last_gga,
+        status.clone(),
+        Duration::from_secs(ntrip.gga_interval),
+    );
 
     let hm = match &meas {
         Some(MeasArgs { geoid: Some(p), .. }) => HeightModel::Grid(Grid::load(p)?),
@@ -220,7 +271,10 @@ fn run(serial: SerialArgs, ntrip: NtripArgs, meas: Option<MeasArgs>) -> Result<(
         antenna_height: m.antenna_height,
         zone: 32,
     });
-    let mut pnr = meas.as_ref().map(|m| m.start_pnr.clone()).unwrap_or_default();
+    let mut pnr = meas
+        .as_ref()
+        .map(|m| m.start_pnr.clone())
+        .unwrap_or_default();
     session::spawn_stdin(tx);
     if meas.is_some() {
         println!("Enter = Punkt {pnr} messen | <PNr> Enter = Punkt mit Nummer | q = Ende");
@@ -280,9 +334,16 @@ fn run(serial: SerialArgs, ntrip: NtripArgs, meas: Option<MeasArgs>) -> Result<(
                 survey::append_csv(&meas.as_ref().unwrap().out, &r)?;
                 println!(
                     "\r{} E {:.3} N {:.3} h {:.3}{}  s {:.1}/{:.1}/{:.1} mm  ({} Ep., {} verw., {:.0} s)",
-                    r.pnr, r.east, r.north, r.h_ell,
+                    r.pnr,
+                    r.east,
+                    r.north,
+                    r.h_ell,
                     r.h_dhhn.map(|h| format!(" H {h:.3}")).unwrap_or_default(),
-                    r.sd_e * 1e3, r.sd_n * 1e3, r.sd_h * 1e3, r.n, r.rejected,
+                    r.sd_e * 1e3,
+                    r.sd_n * 1e3,
+                    r.sd_h * 1e3,
+                    r.n,
+                    r.rejected,
                     t0.elapsed().as_secs_f64()
                 );
                 pnr = survey::next_pnr(p);

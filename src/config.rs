@@ -34,6 +34,8 @@ pub const GGA_VALID: Duration = Duration::from_secs(3);
 pub const STALE_AFTER: Duration = Duration::from_secs(3);
 
 // Speichergrenzen
+/// Zeilen des SAPOS-Protokolls
+pub const COMM_CAPACITY: usize = 2000;
 pub const RAW_CAPACITY: usize = 3000;
 pub const HISTORY_CAPACITY: usize = 600;
 pub const TRACK_CAPACITY: usize = 5000;

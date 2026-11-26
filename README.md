@@ -42,6 +42,21 @@ Gespeichert werden je Punktdatei:
 Rechtswert standardmäßig ohne Zonenkennzahl (einstellbar). Bestehende Dateien werden ergänzt;
 vorhandene Punktnummern werden nur nach ausdrücklicher Wahl ersetzt.
 
+**SAPOS:** Im Reiter *Korrekturdaten* zeigen die Ansichten *Inhalt* und *Kommunikation*, was der
+Dienst überträgt (Stationen, Satelliten, Signale, Transformationsnachrichten) und den Ablauf der
+Verbindung (ohne Zugangsdaten); Protokoll und RTCM-Rohdaten lassen sich speichern. Die Karte zeigt die
+virtuelle Referenzstation und, falls übertragen (1032), die physische Station.
+
+**Höhe aus SAPOS:** SAPOS sendet mit 1021/1023/1025 das Quasigeoid GCG2016 für DHHN2016. Unter
+*Korrekturdaten → Inhalt* oder *Konfiguration → Antenne und Höhe* lässt es sich zuschalten (H = h − ζ).
+Verwendet wird es nur, wenn 1021 keine Datumsänderung enthält, ein physikalischer Höhenindikator
+gesetzt ist, die Lesarten der Gittergeometrie um höchstens 5 mm abweichen und ζ höchstens 2 m vom
+Modell des Empfängers abweicht. Vor der ersten Verwendung auf einem Höhenfestpunkt prüfen.
+
+**Spur:** Der Reiter *Spur* zeigt den Weg der 2D-Position mit automatischem Zoom, farbig nach
+Lösungsart. Mit *Korrekturen anhalten* bleibt SAPOS verbunden, die Daten gehen aber nicht an den
+Empfänger; so lässt sich die Spur mit und ohne Korrektur zeigen.
+
 **Ohne Empfänger ausprobieren** (erfundene Daten):
 
 ```powershell

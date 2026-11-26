@@ -3,6 +3,7 @@
 //! Autor:    Johann Gerner
 
 use crate::app::Action;
+use crate::view_ephem::{self, EphemView};
 use eframe::egui::{self, Ui};
 use gnss_vermessung::model::{RawEntry, RawKind, State};
 use gnss_vermessung::ubxmsg;
@@ -18,6 +19,7 @@ pub enum RawTab {
     Lines,
     Hex,
     Stats,
+    Ephemerides,
 }
 
 #[derive(Default)]
@@ -28,18 +30,30 @@ pub struct RawView {
     /// Standbild bei angehaltener Anzeige
     paused: Option<Vec<RawEntry>>,
     selected: Option<u64>,
+    ephem: EphemView,
 }
 
 fn hex(data: &[u8]) -> String {
-    data.iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(" ")
+    data.iter()
+        .map(|b| format!("{b:02X}"))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn content(e: &RawEntry) -> String {
     if e.kind == RawKind::Nmea {
         return String::from_utf8_lossy(&e.data).into_owned();
     }
-    let more = if e.data.len() > PREVIEW_BYTES { " …" } else { "" };
-    format!("[{:>4} B] {}{more}", e.data.len(), hex(&e.data[..e.data.len().min(PREVIEW_BYTES)]))
+    let more = if e.data.len() > PREVIEW_BYTES {
+        " …"
+    } else {
+        ""
+    };
+    format!(
+        "[{:>4} B] {}{more}",
+        e.data.len(),
+        hex(&e.data[..e.data.len().min(PREVIEW_BYTES)])
+    )
 }
 
 fn line(e: &RawEntry) -> String {
@@ -50,7 +64,16 @@ fn hexdump(data: &[u8]) -> Vec<String> {
     data.chunks(HEX_WIDTH)
         .enumerate()
         .map(|(i, c)| {
-            let ascii: String = c.iter().map(|&b| if (0x20..0x7F).contains(&b) { b as char } else { '.' }).collect();
+            let ascii: String = c
+                .iter()
+                .map(|&b| {
+                    if (0x20..0x7F).contains(&b) {
+                        b as char
+                    } else {
+                        '.'
+                    }
+                })
+                .collect();
             format!("{:04X}  {:<47}  {ascii}", i * HEX_WIDTH, hex(c))
         })
         .collect()
@@ -73,16 +96,33 @@ fn details(e: &RawEntry) -> String {
     out
 }
 
-pub fn show(ui: &mut Ui, st: &State, v: &mut RawView, recording: Option<(String, u64)>, actions: &mut Vec<Action>) {
+pub fn show(
+    ui: &mut Ui,
+    st: &State,
+    v: &mut RawView,
+    recording: Option<(String, u64)>,
+    actions: &mut Vec<Action>,
+) {
     ui.horizontal_wrapped(|ui| {
         ui.selectable_value(&mut v.tab, RawTab::Lines, "Meldungen");
         ui.selectable_value(&mut v.tab, RawTab::Hex, "Hex");
         ui.selectable_value(&mut v.tab, RawTab::Stats, "Statistik");
+        ui.selectable_value(&mut v.tab, RawTab::Ephemerides, "Ephemeriden");
         ui.separator();
-        for (k, n) in [(None, "Alles"), (Some(RawKind::Nmea), "NMEA"), (Some(RawKind::Ubx), "UBX"), (Some(RawKind::Rtcm), "RTCM"), (Some(RawKind::Junk), "Fehler")] {
+        for (k, n) in [
+            (None, "Alles"),
+            (Some(RawKind::Nmea), "NMEA"),
+            (Some(RawKind::Ubx), "UBX"),
+            (Some(RawKind::Rtcm), "RTCM"),
+            (Some(RawKind::Junk), "Fehler"),
+        ] {
             ui.selectable_value(&mut v.kind, k, n);
         }
-        ui.add(egui::TextEdit::singleline(&mut v.search).hint_text("Suchtext").desired_width(140.0));
+        ui.add(
+            egui::TextEdit::singleline(&mut v.search)
+                .hint_text("Suchtext")
+                .desired_width(140.0),
+        );
         let mut paused = v.paused.is_some();
         if ui.toggle_value(&mut paused, "⏸ Anhalten").changed() {
             v.paused = paused.then(|| st.raw.entries.iter().cloned().collect());
@@ -108,34 +148,54 @@ pub fn show(ui: &mut Ui, st: &State, v: &mut RawView, recording: Option<(String,
     });
     ui.separator();
 
+    if v.tab == RawTab::Ephemerides {
+        view_ephem::show(ui, st, &mut v.ephem);
+        return;
+    }
     if v.tab == RawTab::Stats {
-        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-            ui.label(format!("Vom Empfänger gelesen: {:.1} kB", st.bytes_received as f64 / 1024.0));
-            egui::Grid::new("rawstats").num_columns(5).striped(true).spacing([20.0, 3.0]).show(ui, |ui| {
-                for h in ["Meldung", "Anzahl", "Byte", "je Sekunde", "zuletzt vor"] {
-                    ui.strong(h);
-                }
-                ui.end_row();
-                for (name, s) in &st.raw.stats {
-                    let rate = match (s.first, s.last) {
-                        (Some(a), Some(b)) if s.count > 1 && b > a => Some((s.count - 1) as f64 / (b - a).as_secs_f64()),
-                        _ => None,
-                    };
-                    ui.monospace(name);
-                    ui.monospace(s.count.to_string());
-                    ui.monospace(s.bytes.to_string());
-                    ui.monospace(crate::widgets::opt(rate, 2));
-                    ui.monospace(s.last.map_or("–".into(), |t| format!("{} s", t.elapsed().as_secs())));
-                    ui.end_row();
-                }
+        egui::ScrollArea::vertical()
+            .auto_shrink(false)
+            .show(ui, |ui| {
+                ui.label(format!(
+                    "Vom Empfänger gelesen: {:.1} kB",
+                    st.bytes_received as f64 / 1024.0
+                ));
+                egui::Grid::new("rawstats")
+                    .num_columns(5)
+                    .striped(true)
+                    .spacing([20.0, 3.0])
+                    .show(ui, |ui| {
+                        for h in ["Meldung", "Anzahl", "Byte", "je Sekunde", "zuletzt vor"] {
+                            ui.strong(h);
+                        }
+                        ui.end_row();
+                        for (name, s) in &st.raw.stats {
+                            let rate = match (s.first, s.last) {
+                                (Some(a), Some(b)) if s.count > 1 && b > a => {
+                                    Some((s.count - 1) as f64 / (b - a).as_secs_f64())
+                                }
+                                _ => None,
+                            };
+                            ui.monospace(name);
+                            ui.monospace(s.count.to_string());
+                            ui.monospace(s.bytes.to_string());
+                            ui.monospace(crate::widgets::opt(rate, 2));
+                            ui.monospace(
+                                s.last.map_or("–".into(), |t| {
+                                    format!("{} s", t.elapsed().as_secs())
+                                }),
+                            );
+                            ui.end_row();
+                        }
+                    });
             });
-        });
         return;
     }
 
     let needle = v.search.to_lowercase();
     let matches = |e: &&RawEntry| {
-        v.kind.is_none_or(|k| e.kind == k) && (needle.is_empty() || line(e).to_lowercase().contains(&needle))
+        v.kind.is_none_or(|k| e.kind == k)
+            && (needle.is_empty() || line(e).to_lowercase().contains(&needle))
     };
     let list: Vec<&RawEntry> = match &v.paused {
         Some(p) => p.iter().filter(matches).collect(),
@@ -144,45 +204,77 @@ pub fn show(ui: &mut Ui, st: &State, v: &mut RawView, recording: Option<(String,
     let row = ui.text_style_height(&egui::TextStyle::Monospace);
 
     if v.tab == RawTab::Hex {
-        let rows: Vec<String> = list.iter().flat_map(|e| std::iter::once(format!("— {} {}", e.time, e.name)).chain(hexdump(&e.data))).collect();
-        egui::ScrollArea::both().id_salt("hex").auto_shrink(false).stick_to_bottom(true).show_rows(ui, row, rows.len(), |ui, range| {
-            for l in &rows[range] {
-                ui.add(egui::Label::new(egui::RichText::new(l).monospace()).extend());
-            }
-        });
+        let rows: Vec<String> = list
+            .iter()
+            .flat_map(|e| {
+                std::iter::once(format!("— {} {}", e.time, e.name)).chain(hexdump(&e.data))
+            })
+            .collect();
+        egui::ScrollArea::both()
+            .id_salt("hex")
+            .auto_shrink(false)
+            .stick_to_bottom(true)
+            .show_rows(ui, row, rows.len(), |ui, range| {
+                for l in &rows[range] {
+                    ui.add(egui::Label::new(egui::RichText::new(l).monospace()).extend());
+                }
+            });
         return;
     }
 
     if ui.button("Angezeigte Zeilen kopieren").clicked() {
-        ui.ctx().copy_text(list.iter().map(|e| line(e)).collect::<Vec<_>>().join("\r\n"));
+        ui.ctx().copy_text(
+            list.iter()
+                .map(|e| line(e))
+                .collect::<Vec<_>>()
+                .join("\r\n"),
+        );
     }
-    let selected = v.selected.and_then(|seq| list.iter().find(|e| e.seq == seq).map(|e| details(e)));
+    let selected = v
+        .selected
+        .and_then(|seq| list.iter().find(|e| e.seq == seq).map(|e| details(e)));
     if let Some(text) = &selected {
-        egui::Panel::bottom("rawdetail").resizable(true).default_size(230.0).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.strong("Einzelheiten");
-                if ui.button("Kopieren").clicked() {
-                    ui.ctx().copy_text(text.clone());
-                }
-                if ui.button("Schließen").clicked() {
-                    v.selected = None;
-                }
+        egui::Panel::bottom("rawdetail")
+            .resizable(true)
+            .default_size(230.0)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.strong("Einzelheiten");
+                    if ui.button("Kopieren").clicked() {
+                        ui.ctx().copy_text(text.clone());
+                    }
+                    if ui.button("Schließen").clicked() {
+                        v.selected = None;
+                    }
+                });
+                egui::ScrollArea::both()
+                    .id_salt("detail")
+                    .auto_shrink(false)
+                    .show(ui, |ui| {
+                        ui.add(egui::Label::new(egui::RichText::new(text).monospace()).extend());
+                    });
             });
-            egui::ScrollArea::both().id_salt("detail").auto_shrink(false).show(ui, |ui| {
-                ui.add(egui::Label::new(egui::RichText::new(text).monospace()).extend());
-            });
-        });
     }
-    egui::ScrollArea::both().id_salt("raw").auto_shrink(false).stick_to_bottom(true).show_rows(ui, row, list.len(), |ui, range| {
-        for e in &list[range] {
-            let mut text = egui::RichText::new(line(e)).monospace();
-            if e.kind == RawKind::Junk {
-                text = text.color(crate::widgets::BAD);
+    egui::ScrollArea::both()
+        .id_salt("raw")
+        .auto_shrink(false)
+        .stick_to_bottom(true)
+        .show_rows(ui, row, list.len(), |ui, range| {
+            for e in &list[range] {
+                let mut text = egui::RichText::new(line(e)).monospace();
+                if e.kind == RawKind::Junk {
+                    text = text.color(crate::widgets::BAD);
+                }
+                let chosen = v.selected == Some(e.seq);
+                if ui
+                    .add(
+                        egui::Button::selectable(chosen, text)
+                            .wrap_mode(egui::TextWrapMode::Extend),
+                    )
+                    .clicked()
+                {
+                    v.selected = Some(e.seq);
+                }
             }
-            let chosen = v.selected == Some(e.seq);
-            if ui.add(egui::Button::selectable(chosen, text).wrap_mode(egui::TextWrapMode::Extend)).clicked() {
-                v.selected = Some(e.seq);
-            }
-        }
-    });
+        });
 }

@@ -115,6 +115,7 @@ pub const MSG_NAV_TIMELS: u32 = 0x2091_0061;
 pub const MSG_NAV_STATUS: u32 = 0x2091_001b;
 pub const MSG_RXM_RTCM: u32 = 0x2091_0269;
 pub const MSG_MON_RF: u32 = 0x2091_035a;
+pub const MSG_RXM_SFRBX: u32 = 0x2091_0232;
 
 pub const CFG_NAVSPG_INFIL_MINELEV: u32 = 0x2011_00a4; // I1, Grad
 pub const CFG_USBOUTPROT_UBX: u32 = 0x1078_0001; // L
@@ -142,20 +143,33 @@ pub fn gui_config(s: &ReceiverSetup, layers: u8) -> Vec<Step> {
     const MS_PER_S: u16 = 1000;
     // Anzahl Epochen je Sekunde für Meldungen, die nur sekündlich nötig sind
     let per_second = (MS_PER_S / s.rate_ms.max(1)).max(1) as u64;
-    let step = |label, items: &[(u32, u64)]| Step { label, frame: valset(layers, items) };
+    let step = |label, items: &[(u32, u64)]| Step {
+        label,
+        frame: valset(layers, items),
+    };
     let protocols: &[(u32, u64)] = match s.port {
-        Port::Usb => &[(CFG_USBOUTPROT_UBX, 1), (CFG_USBOUTPROT_NMEA, 1), (CFG_USBINPROT_RTCM3X, 1)],
+        Port::Usb => &[
+            (CFG_USBOUTPROT_UBX, 1),
+            (CFG_USBOUTPROT_NMEA, 1),
+            (CFG_USBINPROT_RTCM3X, 1),
+        ],
         _ => &[(CFG_UART1OUTPROT_UBX, 1), (CFG_UART1INPROT_RTCM3X, 1)],
     };
     let mut steps = vec![
         step("Messrate", &[(CFG_RATE_MEAS, s.rate_ms as u64)]),
         step("Protokolle", protocols),
         step("Ambiguitäten fixieren", &[(CFG_NAVHPG_DGNSSMODE, 3)]),
-        step("Dynamikmodell", &[(CFG_NAVSPG_DYNMODEL, s.dyn_model as u64)]),
-        step("Elevationsmaske", &[(CFG_NAVSPG_INFIL_MINELEV, s.elevation_mask as u64)]),
+        step(
+            "Dynamikmodell",
+            &[(CFG_NAVSPG_DYNMODEL, s.dyn_model as u64)],
+        ),
+        step(
+            "Elevationsmaske",
+            &[(CFG_NAVSPG_INFIL_MINELEV, s.elevation_mask as u64)],
+        ),
         step("NMEA hochauflösend", &[(CFG_NMEA_HIGHPREC, 1)]),
     ];
-    let messages: [(&'static str, u32, u64); 20] = [
+    let messages: [(&'static str, u32, u64); 21] = [
         ("NMEA GGA", NMEA_GGA, 1),
         ("NMEA GST", NMEA_GST, 1),
         ("NMEA GSA aus", NMEA_GSA, 0),
@@ -176,10 +190,15 @@ pub fn gui_config(s: &ReceiverSetup, layers: u8) -> Vec<Step> {
         ("NAV-STATUS", MSG_NAV_STATUS, per_second),
         ("RXM-RTCM", MSG_RXM_RTCM, 1),
         ("MON-RF", MSG_MON_RF, per_second),
+        // Bahndaten für die Auswertung der SAPOS-Messungen
+        ("RXM-SFRBX", MSG_RXM_SFRBX, 1),
     ];
     for (label, key, rate) in messages {
         // Raten sind im Empfänger ein Byte groß
-        steps.push(step(label, &[(msgout(key, s.port), rate.min(u8::MAX as u64))]));
+        steps.push(step(
+            label,
+            &[(msgout(key, s.port), rate.min(u8::MAX as u64))],
+        ));
     }
     steps
 }
@@ -209,7 +228,10 @@ mod tests {
     #[test]
     fn checksum_known() {
         // UBX-MON-VER poll: B5 62 0A 04 00 00 0E 34
-        assert_eq!(frame(0x0A, 0x04, &[]), vec![0xB5, 0x62, 0x0A, 0x04, 0, 0, 0x0E, 0x34]);
+        assert_eq!(
+            frame(0x0A, 0x04, &[]),
+            vec![0xB5, 0x62, 0x0A, 0x04, 0, 0, 0x0E, 0x34]
+        );
     }
 
     #[test]

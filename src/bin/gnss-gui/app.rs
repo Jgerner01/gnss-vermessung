@@ -2,10 +2,12 @@
 //! Hardware: simpleRTK2B (u-blox ZED-F9P)
 //! Autor:    Johann Gerner
 
-use crate::view_dop_anim::DopAnim;
+use crate::view_track::{self, Track};
 use crate::view_config::{self, ConfigTab, ConfigView, ToolsView};
+use crate::view_dop_anim::DopAnim;
 use crate::view_map::{self, MapView};
 use crate::view_measure::{self, MeasureView, Pending};
+use crate::view_ntrip::NtripView;
 use crate::view_raw::{self, RawView};
 use crate::view_sky::{self, SkyView};
 use crate::view_update::{self, Updater};
@@ -23,8 +25,8 @@ use gnss_vermessung::ntrip::NtripConfig;
 use gnss_vermessung::settings::{self, HeightMode, Settings};
 use gnss_vermessung::{survey, ubx, update, version};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 const IDLE_REPAINT: Duration = Duration::from_secs(1);
@@ -48,6 +50,7 @@ enum Tab {
     Dop,
     Time,
     Map,
+    Track,
     Ntrip,
     Raw,
     Config,
@@ -55,7 +58,7 @@ enum Tab {
     Help,
 }
 
-const TABS: [(Tab, &str); 12] = [
+const TABS: [(Tab, &str); 13] = [
     (Tab::Status, "Status"),
     (Tab::Field, "Großanzeige"),
     (Tab::Measure, "Messen"),
@@ -63,6 +66,7 @@ const TABS: [(Tab, &str); 12] = [
     (Tab::Dop, "DOP"),
     (Tab::Time, "Zeit"),
     (Tab::Map, "Karte"),
+    (Tab::Track, "Spur"),
     (Tab::Ntrip, "Korrekturdaten"),
     (Tab::Raw, "Rohdaten"),
     (Tab::Config, "Konfiguration"),
@@ -81,6 +85,12 @@ pub enum Action {
     StartRecording,
     StopRecording,
     ClearRaw,
+    ClearComm,
+    ClearTrack,
+    SetForward(bool),
+    SaveComm,
+    StartRtcmRecording,
+    StopRtcmRecording,
     StartMeasure,
     CancelMeasure,
     SavePoint { replace: bool },
@@ -126,6 +136,8 @@ pub struct App {
     raw: RawView,
     sky: SkyView,
     dop_anim: DopAnim,
+    track: Track,
+    ntrip_view: NtripView,
     updater: Updater,
     map: MapView,
     measure: MeasureView,
@@ -164,13 +176,23 @@ impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, start: Start) -> Self {
         let (settings, message) = match Settings::load() {
             Ok(s) => (s, None),
-            Err(e) => (Settings::default(), Some((format!("Einstellungen: {e:#}"), true))),
+            Err(e) => (
+                Settings::default(),
+                Some((format!("Einstellungen: {e:#}"), true)),
+            ),
         };
         let settings_ok = message.is_none();
         let password = settings::load_password(&settings.user).unwrap_or_default();
         let shots = start.screenshots.map(|dir| {
             let (sender, received) = mpsc::channel();
-            Shots { dir, index: 0, since: Instant::now(), requested: false, received, sender }
+            Shots {
+                dir,
+                index: 0,
+                since: Instant::now(),
+                requested: false,
+                received,
+                sender,
+            }
         });
         let mut app = App {
             password,
@@ -184,12 +206,20 @@ impl App {
             height: HeightModel::None,
             height_key: None,
             raw: RawView::default(),
-            sky: SkyView { trails: true, ..Default::default() },
+            sky: SkyView {
+                trails: true,
+                ..Default::default()
+            },
             dop_anim: DopAnim::default(),
+            track: Track::default(),
+            ntrip_view: NtripView::default(),
             updater: Updater::default(),
             map: MapView::default(),
             measure: MeasureView::default(),
-            config: ConfigView { ports: view_config::list_ports(), ..Default::default() },
+            config: ConfigView {
+                ports: view_config::list_ports(),
+                ..Default::default()
+            },
             tools: ToolsView::default(),
             sourcetable: None,
             confirm_defaults: false,
@@ -233,7 +263,10 @@ impl App {
         }
         self.engine = None;
         self.last_attempt = Instant::now();
-        let source = Source::Serial { device: self.settings.device.clone(), baud: self.settings.baud };
+        let source = Source::Serial {
+            device: self.settings.device.clone(),
+            baud: self.settings.baud,
+        };
         match Engine::start(source, Self::notify(ctx)) {
             Ok(engine) => {
                 self.engine = Some(engine);
@@ -251,15 +284,23 @@ impl App {
     }
 
     fn disconnect(&mut self) {
+        self.track.clear();
         self.want_connection = false;
         self.engine = None;
         self.info("Getrennt");
     }
 
     fn start_replay(&mut self, ctx: &egui::Context, path: PathBuf) {
+        self.track.clear();
         self.want_connection = false;
         self.engine = None;
-        match Engine::start(Source::Replay { path: path.clone(), speed: self.replay_speed }, Self::notify(ctx)) {
+        match Engine::start(
+            Source::Replay {
+                path: path.clone(),
+                speed: self.replay_speed,
+            },
+            Self::notify(ctx),
+        ) {
             Ok(e) => {
                 self.engine = Some(e);
                 self.info(format!("Wiedergabe {}", path.display()));
@@ -275,7 +316,12 @@ impl App {
             dyn_model: self.settings.dyn_model,
             elevation_mask: self.settings.elevation_mask,
         };
-        let layers = ubx::LAYER_RAM | if persist { ubx::LAYER_BBR | ubx::LAYER_FLASH } else { 0 };
+        let layers = ubx::LAYER_RAM
+            | if persist {
+                ubx::LAYER_BBR | ubx::LAYER_FLASH
+            } else {
+                0
+            };
         if let Some(e) = &self.engine {
             e.configure(setup, layers);
         }
@@ -307,6 +353,19 @@ impl App {
 
     /// Lädt das Höhenmodell neu, wenn sich die Einstellungen geändert haben.
     fn update_height(&mut self) {
+        if self.settings.sapos_transform {
+            // Gitter wechselt mit der Position: bei jedem Durchlauf neu übernehmen
+            self.height_key = None;
+            self.height = match &self.engine {
+                Some(e) => {
+                    let st = e.state();
+                    let geoid_sep = st.gga.as_ref().map(|g| g.0.geoid_sep);
+                    HeightModel::Sapos(Box::new((st.ntrip.content.transform.clone(), geoid_sep)))
+                }
+                None => HeightModel::None,
+            };
+            return;
+        }
         let s = &self.settings;
         let key = (s.height_mode, s.geoid_file.clone(), s.zeta.to_bits());
         if self.height_key.as_ref() == Some(&key) {
@@ -317,13 +376,15 @@ impl App {
             HeightMode::Ellipsoidal => HeightModel::None,
             HeightMode::Constant => HeightModel::Constant(s.zeta),
             HeightMode::Grid if s.geoid_file.trim().is_empty() => HeightModel::None,
-            HeightMode::Grid => match Grid::load(Path::new(s.geoid_file.trim().trim_matches('"'))) {
-                Ok(g) => HeightModel::Grid(g),
-                Err(e) => {
-                    self.message = Some((format!("{e:#}"), true));
-                    HeightModel::None
+            HeightMode::Grid => {
+                match Grid::load(Path::new(s.geoid_file.trim().trim_matches('"'))) {
+                    Ok(g) => HeightModel::Grid(g),
+                    Err(e) => {
+                        self.message = Some((format!("{e:#}"), true));
+                        HeightModel::None
+                    }
                 }
-            },
+            }
         };
     }
 
@@ -346,7 +407,23 @@ impl App {
             self.error("Punktnummer fehlt.");
             return;
         }
-        if self.settings.height_mode == HeightMode::Grid && !matches!(self.height, HeightModel::Grid(_)) {
+        if self.settings.sapos_transform {
+            let check = self.engine.as_ref().map(|e| {
+                let st = e.state();
+                let geoid_sep = st.gga.as_ref().map(|g| g.0.geoid_sep);
+                match &st.solution {
+                    Some(sol) => st.ntrip.content.transform.height(sol.lat, sol.lon, geoid_sep).map(|_| ()),
+                    None => Err("keine Position".to_string()),
+                }
+            });
+            if let Some(Err(why)) = check {
+                self.error(format!("SAPOS-Höhentransformation nicht verfügbar: {why}. Messung nicht gestartet."));
+                return;
+            }
+        }
+        if self.settings.height_mode == HeightMode::Grid
+            && !matches!(self.height, HeightModel::Grid(_))
+        {
             self.error("Quasigeoid-Gitter ist nicht geladen. Messung nicht gestartet.");
             return;
         }
@@ -374,7 +451,11 @@ impl App {
             if !st.measurement.as_ref().is_some_and(|m| m.done) {
                 return;
             }
-            let firmware = st.version.as_ref().map(|v| v.2.join(" ")).unwrap_or_default();
+            let firmware = st
+                .version
+                .as_ref()
+                .map(|v| v.2.join(" "))
+                .unwrap_or_default();
             let gdop = st.receiver_dop.map(|d| d.g);
             let mountpoint = st.ntrip.mountpoint.clone();
             match st.measurement.take() {
@@ -383,12 +464,18 @@ impl App {
             }
         };
         let replay = engine.replay;
-        let Some(r) = measurement.result(&self.height) else { return };
-        if self.settings.height_mode != HeightMode::Ellipsoidal && r.h_dhhn.is_none() {
+        let Some(r) = measurement.result(&self.height) else {
+            return;
+        };
+        if (self.settings.sapos_transform || self.settings.height_mode != HeightMode::Ellipsoidal) && r.h_dhhn.is_none() {
             self.error("Punkt liegt außerhalb des Quasigeoid-Gitters. Ergebnis verworfen.");
             return;
         }
-        let x = if self.settings.zone_prefix { r.east } else { r.east - f64::from(UTM_ZONE) * 1e6 };
+        let x = if self.settings.zone_prefix {
+            r.east
+        } else {
+            r.east - f64::from(UTM_ZONE) * 1e6
+        };
         let epochs = &measurement.accepted;
         let mean_pdop = epochs.iter().map(|e| e.1.pdop).sum::<f64>() / epochs.len() as f64;
         let min_sats = epochs.iter().map(|e| e.1.num_sv).min().unwrap_or(0);
@@ -398,6 +485,7 @@ impl App {
         };
         let c = &measurement.criteria;
         let height = match self.settings.height_mode {
+            _ if self.settings.sapos_transform => "SAPOS RTCM 1021/1023 (GCG2016)".to_string(),
             HeightMode::Ellipsoidal => "ellipsoidisch GRS80".to_string(),
             HeightMode::Grid => format!("Gitter {}", self.settings.geoid_file),
             HeightMode::Constant => format!("konstant zeta {:.4}", self.settings.zeta),
@@ -407,22 +495,49 @@ impl App {
             ("sOst_mm", format!("{:.1}", r.sd_e * 1e3)),
             ("sNord_mm", format!("{:.1}", r.sd_n * 1e3)),
             ("sHoehe_mm", format!("{:.1}", r.sd_h * 1e3)),
-            ("Sigma2D_Empf_mm", format!("{:.1}", mean(|s| s.sigma_2d()) * 1e3)),
-            ("SigmaH_Empf_mm", format!("{:.1}", mean(|s| s.sigma_h()) * 1e3)),
+            (
+                "Sigma2D_Empf_mm",
+                format!("{:.1}", mean(|s| s.sigma_2d()) * 1e3),
+            ),
+            (
+                "SigmaH_Empf_mm",
+                format!("{:.1}", mean(|s| s.sigma_h()) * 1e3),
+            ),
             ("Epochen", r.n.to_string()),
             ("verworfen", r.rejected.to_string()),
             ("Neubeginne", measurement.restarts.to_string()),
             ("Dauer_s", format!("{:.1}", measurement.seconds())),
-            ("Stabhoehe_m", format!("{:.4}", measurement.request.pole_height)),
-            ("Antennenoffset_m", format!("{:.4}", measurement.request.antenna_offset)),
+            (
+                "Stabhoehe_m",
+                format!("{:.4}", measurement.request.pole_height),
+            ),
+            (
+                "Antennenoffset_m",
+                format!("{:.4}", measurement.request.antenna_offset),
+            ),
             ("Hoehenbezug", height),
             ("PDOP_Mittel", format!("{mean_pdop:.2}")),
-            ("GDOP_Ende", gdop.map_or_else(String::new, |g| format!("{g:.2}"))),
+            (
+                "GDOP_Ende",
+                gdop.map_or_else(String::new, |g| format!("{g:.2}")),
+            ),
             ("Sat_min", min_sats.to_string()),
             ("Korrekturalter_max_s", format!("{max_age:.1}")),
             ("Mountpoint", mountpoint),
-            ("Referenzstation", epochs.last().and_then(|e| e.1.ref_station.clone()).unwrap_or_default()),
-            ("Grenzen", format!("s2D {} sH {} Alter {} PDOP {} Sat {}", c.max_sigma_2d, c.max_sigma_h, c.max_age, c.max_pdop, c.min_sats)),
+            (
+                "Referenzstation",
+                epochs
+                    .last()
+                    .and_then(|e| e.1.ref_station.clone())
+                    .unwrap_or_default(),
+            ),
+            (
+                "Grenzen",
+                format!(
+                    "s2D {} sH {} Alter {} PDOP {} Sat {}",
+                    c.max_sigma_2d, c.max_sigma_h, c.max_age, c.max_pdop, c.min_sats
+                ),
+            ),
             ("Firmware", firmware),
             ("Programm", version::FULL.to_string()),
         ];
@@ -433,7 +548,11 @@ impl App {
             z: r.h_dhhn.unwrap_or(r.h_ell),
             code: export::clean(&measurement.request.code),
             remark: measurement.request.remark.clone(),
-            source: if replay { "WIEDERGABE".into() } else { "GNSS RTK".into() },
+            source: if replay {
+                "WIEDERGABE".into()
+            } else {
+                "GNSS RTK".into()
+            },
             timestamp: Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, false),
             protocol,
         };
@@ -442,7 +561,12 @@ impl App {
             .unwrap_or_default()
             .into_iter()
             .find(|p| p.nr.eq_ignore_ascii_case(&point.nr));
-        self.measure.pending = Some(Pending { point, sd: (r.sd_e, r.sd_n, r.sd_h), measurement, existing });
+        self.measure.pending = Some(Pending {
+            point,
+            sd: (r.sd_e, r.sd_n, r.sd_h),
+            measurement,
+            existing,
+        });
         self.tab = Tab::Measure;
         if self.settings.sounds {
             tone(TONE_DONE);
@@ -455,24 +579,38 @@ impl App {
         if source != "WIEDERGABE" {
             return files.csv;
         }
-        let name = files.kor.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        let name = files
+            .kor
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
         files.kor.with_file_name(format!("{name}-wiedergabe"))
     }
 
     fn save_point(&mut self, replace: bool) {
-        let Some(p) = &self.measure.pending else { return };
+        let Some(p) = &self.measure.pending else {
+            return;
+        };
         let target = self.target(&p.point.source);
         let meta = export::Meta {
             project: self.settings.project.clone(),
             operator: self.settings.operator.clone(),
             date: Local::now().format("%Y-%m-%d").to_string(),
             coord_system: "ETRS89/UTM32".into(),
-            height_system: if self.settings.height_mode == HeightMode::Ellipsoidal { "ellipsoidisch GRS80".into() } else { "DHHN2016".into() },
+            height_system: if !self.settings.sapos_transform && self.settings.height_mode == HeightMode::Ellipsoidal {
+                "ellipsoidisch GRS80".into()
+            } else {
+                "DHHN2016".into()
+            },
         };
         match export::save(&target, &meta, &p.point, replace) {
             Ok(()) => {
                 let nr = p.point.nr.clone();
-                self.info(format!("Punkt {nr} gespeichert in {}", export::files(&target).csv.display()));
+                self.info(format!(
+                    "Punkt {nr} gespeichert in {}",
+                    export::files(&target).csv.display()
+                ));
                 self.measure.nr = survey::next_pnr(&nr);
                 self.measure.remark.clear();
                 self.measure.pending = None;
@@ -484,7 +622,11 @@ impl App {
     }
 
     fn save_settings(&mut self) {
-        match self.settings.save().and_then(|()| settings::save_password(self.settings.user.trim(), &self.password)) {
+        match self
+            .settings
+            .save()
+            .and_then(|()| settings::save_password(self.settings.user.trim(), &self.password))
+        {
             Ok(()) => {
                 self.settings_ok = true;
                 self.info("Einstellungen gespeichert");
@@ -495,9 +637,14 @@ impl App {
 
     /// Tauscht die Programmdateien aus, startet die neue Version und beendet diese.
     fn install_update(&mut self, ctx: &egui::Context) {
-        let view_update::Status::Ready(_, source) = &self.updater.status else { return };
+        let view_update::Status::Ready(_, source) = &self.updater.status else {
+            return;
+        };
         let source = source.clone();
-        let measuring = self.engine.as_ref().is_some_and(|e| e.state().measurement.is_some());
+        let measuring = self
+            .engine
+            .as_ref()
+            .is_some_and(|e| e.state().measurement.is_some());
         if measuring || self.measure.pending.is_some() {
             self.error("Erst die laufende Messung speichern oder verwerfen.");
             return;
@@ -505,13 +652,17 @@ impl App {
         let exe = match std::env::current_exe() {
             Ok(p) if update::is_installed(&p) => p,
             _ => {
-                self.error("Dieser Programmstand ist ein Entwicklungsbuild und wird nicht ersetzt.");
+                self.error(
+                    "Dieser Programmstand ist ein Entwicklungsbuild und wird nicht ersetzt.",
+                );
                 return;
             }
         };
         let Some(dir) = exe.parent() else { return };
         if let Err(e) = update::apply(&source, dir) {
-            self.error(format!("Update fehlgeschlagen, bisherige Version bleibt: {e:#}"));
+            self.error(format!(
+                "Update fehlgeschlagen, bisherige Version bleibt: {e:#}"
+            ));
             return;
         }
         // Schnittstelle freigeben und Einstellungen sichern, bevor die neue Version liest
@@ -523,7 +674,10 @@ impl App {
             // die alte Version schreibt beim Beenden nicht mehr
             self.settings_ok = false;
         }
-        match std::process::Command::new(dir.join(update::GUI_EXE)).current_dir(dir).spawn() {
+        match std::process::Command::new(dir.join(update::GUI_EXE))
+            .current_dir(dir)
+            .spawn()
+        {
             Ok(_) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
             Err(e) => self.error(format!("Update installiert, Neustart fehlgeschlagen: {e}")),
         }
@@ -544,7 +698,10 @@ impl App {
             }
             Action::Configure { persist } => self.configure(persist),
             Action::OpenReplay => {
-                if let Some(p) = rfd::FileDialog::new().add_filter("Aufzeichnung", &["ubx", "bin", "log"]).pick_file() {
+                if let Some(p) = rfd::FileDialog::new()
+                    .add_filter("Aufzeichnung", &["ubx", "bin", "log"])
+                    .pick_file()
+                {
                     self.start_replay(ctx, p);
                 }
             }
@@ -554,14 +711,71 @@ impl App {
                     return;
                 }
                 let name = format!("rohdaten_{}.ubx", Local::now().format("%Y%m%d_%H%M%S"));
-                if let Some(p) = rfd::FileDialog::new().add_filter("Rohdaten", &["ubx"]).set_file_name(name).save_file()
-                    && let Some(Err(e)) = self.engine.as_ref().map(|en| en.start_recording(&p)) {
-                        self.error(format!("{e:#}"));
-                    }
+                if let Some(p) = rfd::FileDialog::new()
+                    .add_filter("Rohdaten", &["ubx"])
+                    .set_file_name(name)
+                    .save_file()
+                    && let Some(Err(e)) = self.engine.as_ref().map(|en| en.start_recording(&p))
+                {
+                    self.error(format!("{e:#}"));
+                }
             }
             Action::StopRecording => {
                 if let Some(e) = &self.engine {
                     e.stop_recording();
+                }
+            }
+            Action::ClearTrack => self.track.clear(),
+            Action::SetForward(on) => {
+                if let Some(e) = &self.engine {
+                    e.set_forward(on);
+                }
+            }
+            Action::ClearComm => {
+                if let Some(e) = &self.engine {
+                    e.state().comm.clear();
+                }
+            }
+            Action::SaveComm => {
+                let Some(e) = &self.engine else { return };
+                let text = view_ntrip::log_text(&e.state());
+                let name = format!("sapos_{}.txt", Local::now().format("%Y%m%d_%H%M%S"));
+                if let Some(p) = rfd::FileDialog::new()
+                    .add_filter("Text", &["txt"])
+                    .set_file_name(name)
+                    .save_file()
+                {
+                    match std::fs::write(&p, text) {
+                        Ok(()) => self.info(format!("Protokoll gespeichert: {}", p.display())),
+                        Err(e) => self.error(format!("Protokoll nicht gespeichert: {e}")),
+                    }
+                }
+            }
+            Action::StartRtcmRecording => {
+                if self.engine.is_none() {
+                    self.error("Nicht verbunden.");
+                    return;
+                }
+                let name = format!("sapos_{}.rtcm3", Local::now().format("%Y%m%d_%H%M%S"));
+                let Some(p) = rfd::FileDialog::new()
+                    .add_filter("RTCM", &["rtcm3"])
+                    .set_file_name(name)
+                    .save_file()
+                else {
+                    return;
+                };
+                match std::fs::File::create(&p) {
+                    Ok(file) => {
+                        if let Some(e) = &self.engine {
+                            e.state().rtcm_file = Some((file, p, 0));
+                        }
+                    }
+                    Err(e) => self.error(format!("RTCM-Mitschnitt nicht anlegbar: {e}")),
+                }
+            }
+            Action::StopRtcmRecording => {
+                if let Some(e) = &self.engine {
+                    e.state().rtcm_file = None;
                 }
             }
             Action::ClearRaw => {
@@ -592,7 +806,11 @@ impl App {
                 if let Some(dir) = current.parent().filter(|d| d.is_dir()) {
                     d = d.set_directory(dir);
                 }
-                let chosen = if new { d.set_file_name("messung-kor.csv").save_file() } else { d.pick_file() };
+                let chosen = if new {
+                    d.set_file_name("messung-kor.csv").save_file()
+                } else {
+                    d.pick_file()
+                };
                 if let Some(p) = chosen {
                     self.settings.output = export::files(&p).csv.display().to_string();
                     self.reload_points();
@@ -608,7 +826,8 @@ impl App {
             Action::ReloadSettings => match Settings::load() {
                 Ok(s) => {
                     self.settings = s;
-                    self.password = settings::load_password(&self.settings.user).unwrap_or_default();
+                    self.password =
+                        settings::load_password(&self.settings.user).unwrap_or_default();
                     self.reload_points();
                     self.info("Einstellungen neu geladen");
                 }
@@ -620,16 +839,20 @@ impl App {
                 let (tx, rx) = mpsc::channel();
                 let ctx = ctx.clone();
                 std::thread::spawn(move || {
-                    let result = cfg.sourcetable().map_err(|e| format!("{e:#}")).map(|lines| {
-                        lines
-                            .iter()
-                            .map(|l| {
-                                let f: Vec<&str> = l.split(';').collect();
-                                let get = |i: usize| f.get(i).copied().unwrap_or("").to_string();
-                                (get(1), format!("{} {}", get(3), get(6)))
-                            })
-                            .collect()
-                    });
+                    let result = cfg
+                        .sourcetable()
+                        .map_err(|e| format!("{e:#}"))
+                        .map(|lines| {
+                            lines
+                                .iter()
+                                .map(|l| {
+                                    let f: Vec<&str> = l.split(';').collect();
+                                    let get =
+                                        |i: usize| f.get(i).copied().unwrap_or("").to_string();
+                                    (get(1), format!("{} {}", get(3), get(6)))
+                                })
+                                .collect()
+                        });
                     let _ = tx.send(result);
                     ctx.request_repaint();
                 });
@@ -644,27 +867,45 @@ impl App {
             self.info(hint);
         }
         if let Some(rx) = &self.sourcetable
-            && let Ok(result) = rx.try_recv() {
-                match result {
-                    Ok(list) if list.is_empty() => self.config.sourcetable_status = "Antwort ohne Mountpoints".into(),
-                    Ok(list) => {
-                        self.config.sourcetable_status = format!("{} Mountpoints empfangen", list.len());
-                        self.config.mountpoints = list;
-                    }
-                    Err(e) => self.config.sourcetable_status = e,
+            && let Ok(result) = rx.try_recv()
+        {
+            match result {
+                Ok(list) if list.is_empty() => {
+                    self.config.sourcetable_status = "Antwort ohne Mountpoints".into()
                 }
-                self.sourcetable = None;
+                Ok(list) => {
+                    self.config.sourcetable_status =
+                        format!("{} Mountpoints empfangen", list.len());
+                    self.config.mountpoints = list;
+                }
+                Err(e) => self.config.sourcetable_status = e,
             }
+            self.sourcetable = None;
+        }
         // Verbindungsabbruch erkennen und neu verbinden
-        let lost = self.engine.as_ref().and_then(|e| e.state().link_error.clone());
+        if let Some(e) = &self.engine {
+            self.track.tick(&e.state());
+        }
+        let lost = self
+            .engine
+            .as_ref()
+            .and_then(|e| e.state().link_error.clone());
         if let Some(e) = lost {
             self.engine = None;
             self.error(e);
         }
-        if self.want_connection && self.engine.is_none() && self.settings.auto_reconnect && self.last_attempt.elapsed() >= RECONNECT_INTERVAL {
+        if self.want_connection
+            && self.engine.is_none()
+            && self.settings.auto_reconnect
+            && self.last_attempt.elapsed() >= RECONNECT_INTERVAL
+        {
             self.connect(ctx);
         }
-        let fix = self.engine.as_ref().and_then(|e| e.state().solution.as_ref().map(|s| s.fix)).unwrap_or_default();
+        let fix = self
+            .engine
+            .as_ref()
+            .and_then(|e| e.state().solution.as_ref().map(|s| s.fix))
+            .unwrap_or_default();
         if self.settings.sounds {
             if fix == Fix::Fixed && self.last_fix != Fix::Fixed {
                 tone(TONE_FIX);
@@ -686,21 +927,39 @@ impl App {
         // Tasten gelten nicht, solange ein Eingabefeld oder Element den Fokus hat
         let focused = ctx.memory(|m| m.focused().is_some());
         let (f5, space, enter, esc) = ctx.input(|i| {
-            (i.key_pressed(Key::F5), i.key_pressed(Key::Space), i.key_pressed(Key::Enter), i.key_pressed(Key::Escape))
+            (
+                i.key_pressed(Key::F5),
+                i.key_pressed(Key::Space),
+                i.key_pressed(Key::Enter),
+                i.key_pressed(Key::Escape),
+            )
         });
         if f5 {
-            actions.push(if self.engine.is_some() { Action::Disconnect } else { Action::Connect });
+            actions.push(if self.engine.is_some() {
+                Action::Disconnect
+            } else {
+                Action::Connect
+            });
         }
         if focused {
             return;
         }
-        let measuring = self.engine.as_ref().is_some_and(|e| e.state().measurement.is_some());
+        let measuring = self
+            .engine
+            .as_ref()
+            .is_some_and(|e| e.state().measurement.is_some());
         if space && !measuring && self.measure.pending.is_none() {
             self.tab = Tab::Measure;
             actions.push(Action::StartMeasure);
         }
         // Ersetzen vorhandener Punkte nur per Mausklick
-        if enter && self.measure.pending.as_ref().is_some_and(|p| p.existing.is_none()) {
+        if enter
+            && self
+                .measure
+                .pending
+                .as_ref()
+                .is_some_and(|p| p.existing.is_none())
+        {
             actions.push(Action::SavePoint { replace: false });
         }
         if esc && measuring {
@@ -831,22 +1090,39 @@ impl App {
                 }
             }
             ui.separator();
-            ui.label(format!("SAPOS {} {:.1} kB/s", st.ntrip.phase.label(), st.ntrip.rate / 1024.0));
+            ui.label(format!(
+                "SAPOS {} {:.1} kB/s",
+                st.ntrip.phase.label(),
+                st.ntrip.rate / 1024.0
+            ));
             if let Some(s) = &st.solution {
                 ui.separator();
                 ui.colored_label(fix_color(s.fix), s.fix.label());
                 ui.label(format!("Alter {} s", opt(s.age, 1)));
-                ui.label(format!("Sat {}/{}", s.num_sv, st.sats.iter().filter(|s| s.cno > 0).count()));
+                ui.label(format!(
+                    "Sat {}/{}",
+                    s.num_sv,
+                    st.sats.iter().filter(|s| s.cno > 0).count()
+                ));
                 ui.label(format!("GDOP {}", opt(st.receiver_dop.map(|d| d.g), 2)));
             }
-            if let Some(t) = st.time_utc.as_ref().and_then(|t| gnss_vermessung::gtime::utc_datetime(&t.0)) {
+            if let Some(t) = st
+                .time_utc
+                .as_ref()
+                .and_then(|t| gnss_vermessung::gtime::utc_datetime(&t.0))
+            {
                 ui.separator();
                 ui.label(format!("UTC {}", t.format("%H:%M:%S")));
             }
             if let Some((text, is_error)) = &self.message {
                 ui.separator();
-                let color = if *is_error { BAD } else { ui.visuals().text_color() };
-                ui.add(egui::Label::new(egui::RichText::new(text).color(color)).truncate()).on_hover_text(text);
+                let color = if *is_error {
+                    BAD
+                } else {
+                    ui.visuals().text_color()
+                };
+                ui.add(egui::Label::new(egui::RichText::new(text).color(color)).truncate())
+                    .on_hover_text(text);
             }
         });
     }
@@ -870,25 +1146,31 @@ impl App {
         }
         // Beenden nachfragen, solange eine Messung nicht gespeichert ist
         if ctx.input(|i| i.viewport().close_requested()) && !self.close_confirmed {
-            let open = self.measure.pending.is_some() || self.engine.as_ref().is_some_and(|e| e.state().measurement.is_some());
+            let open = self.measure.pending.is_some()
+                || self
+                    .engine
+                    .as_ref()
+                    .is_some_and(|e| e.state().measurement.is_some());
             if open {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.confirm_close = true;
             }
         }
         if self.confirm_close {
-            egui::Window::new("Beenden").collapsible(false).show(ctx, |ui| {
-                ui.label("Eine Messung ist noch nicht gespeichert. Trotzdem beenden?");
-                ui.horizontal(|ui| {
-                    if ui.button("Beenden").clicked() {
-                        self.close_confirmed = true;
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                    }
-                    if ui.button("Zurück").clicked() {
-                        self.confirm_close = false;
-                    }
+            egui::Window::new("Beenden")
+                .collapsible(false)
+                .show(ctx, |ui| {
+                    ui.label("Eine Messung ist noch nicht gespeichert. Trotzdem beenden?");
+                    ui.horizontal(|ui| {
+                        if ui.button("Beenden").clicked() {
+                            self.close_confirmed = true;
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                        if ui.button("Zurück").clicked() {
+                            self.confirm_close = false;
+                        }
+                    });
                 });
-            });
         }
     }
 
@@ -898,8 +1180,16 @@ impl App {
         ctx.request_repaint_after(Duration::from_millis(100));
         if let Ok(img) = shots.received.try_recv() {
             let bytes: Vec<u8> = img.pixels.iter().flat_map(|p| p.to_array()).collect();
-            let path = shots.dir.join(format!("{:02}_{:?}.png", shots.index, self.tab));
-            let saved = image::save_buffer(&path, &bytes, img.size[0] as u32, img.size[1] as u32, image::ColorType::Rgba8);
+            let path = shots
+                .dir
+                .join(format!("{:02}_{:?}.png", shots.index, self.tab));
+            let saved = image::save_buffer(
+                &path,
+                &bytes,
+                img.size[0] as u32,
+                img.size[1] as u32,
+                image::ColorType::Rgba8,
+            );
             if let Err(e) = saved {
                 eprintln!("{}: {e}", path.display());
             }
@@ -935,7 +1225,11 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        ctx.set_theme(if self.settings.dark { egui::Theme::Dark } else { egui::Theme::Light });
+        ctx.set_theme(if self.settings.dark {
+            egui::Theme::Dark
+        } else {
+            egui::Theme::Light
+        });
         ctx.set_zoom_factor(self.settings.scale);
         self.screenshots(&ctx);
         let mut actions = Vec::new();
@@ -965,6 +1259,7 @@ impl eframe::App for App {
             .map(|(p, n)| (p.display().to_string(), n));
         let ntrip_running = self.engine.as_ref().is_some_and(Engine::ntrip_running);
         let connected = self.engine.is_some();
+        let forwarding = self.engine.as_ref().filter(|e| !e.replay && e.ntrip_running()).map(Engine::forwarding);
         {
             let guard = self.engine.as_ref().map(Engine::state);
             let empty;
@@ -976,24 +1271,53 @@ impl eframe::App for App {
                 }
             };
             egui::Panel::bottom("statusbar").show(ui, |ui| self.status_bar(ui, st));
-            if !matches!(self.tab, Tab::Field | Tab::Map) {
-                egui::Panel::right("side").resizable(false).exact_size(SIDE_WIDTH).show(ui, |ui| {
-                    view_status::side(ui, st, &self.height);
-                });
+            if !matches!(self.tab, Tab::Field | Tab::Map | Tab::Track) {
+                egui::Panel::right("side")
+                    .resizable(false)
+                    .exact_size(SIDE_WIDTH)
+                    .show(ui, |ui| {
+                        view_status::side(ui, st, &self.height);
+                    });
             }
             egui::CentralPanel::default().show(ui, |ui| match self.tab {
                 Tab::Status => view_status::status(ui, st, &self.height),
                 Tab::Field => view_status::field(ui, st, &self.height),
-                Tab::Measure => view_measure::show(ui, st, &mut self.measure, &mut self.settings, connected, &mut actions),
+                Tab::Measure => view_measure::show(
+                    ui,
+                    st,
+                    &mut self.measure,
+                    &mut self.settings,
+                    connected,
+                    &mut actions,
+                ),
                 Tab::Sky => view_sky::show(ui, st, &mut self.sky, &mut self.settings),
                 Tab::Dop => view_sky::show_dop(ui, st, &mut self.dop_anim, &mut self.settings),
                 Tab::Time => view_time::show(ui, st),
-                Tab::Map => view_map::show(ui, st, &self.measure.points, &mut self.map, &mut self.settings),
-                Tab::Ntrip => view_ntrip::show(ui, st, ntrip_running, &mut actions),
+                Tab::Track => view_track::show(ui, &mut self.track, forwarding, &mut actions),
+                Tab::Map => view_map::show(
+                    ui,
+                    st,
+                    &self.measure.points,
+                    &mut self.map,
+                    &mut self.settings,
+                ),
+                Tab::Ntrip => {
+                    view_ntrip::show(ui, st, &mut self.ntrip_view, &mut self.settings, ntrip_running, &mut actions)
+                }
                 Tab::Raw => view_raw::show(ui, st, &mut self.raw, recording, &mut actions),
-                Tab::Config => view_config::show(ui, st, &mut self.config, &mut self.settings, &mut self.password, connected, &mut actions),
+                Tab::Config => view_config::show(
+                    ui,
+                    st,
+                    &mut self.config,
+                    &mut self.settings,
+                    &mut self.password,
+                    connected,
+                    &mut actions,
+                ),
                 Tab::Tools => view_config::tools(ui, &mut self.tools),
-                Tab::Help => view_config::help(ui, st, &mut self.settings, &self.updater, &mut actions),
+                Tab::Help => {
+                    view_config::help(ui, st, &mut self.settings, &self.updater, &mut actions)
+                }
             });
         }
         self.dialogs(&ctx);
@@ -1004,9 +1328,11 @@ impl eframe::App for App {
 
     fn on_exit(&mut self) {
         // Darstellung und zuletzt verwendete Werte behalten (ohne Passwort)
-        if self.shots.is_none() && self.settings_ok
-            && let Err(e) = self.settings.save() {
-                eprintln!("{e:#}");
-            }
+        if self.shots.is_none()
+            && self.settings_ok
+            && let Err(e) = self.settings.save()
+        {
+            eprintln!("{e:#}");
+        }
     }
 }

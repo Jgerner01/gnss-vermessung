@@ -8,8 +8,12 @@
 use gnss_vermessung::nmea::checksum;
 use gnss_vermessung::ubx::frame;
 
-const EPOCHS: u32 = 300;
-const FLOAT_EPOCHS: u32 = 15;
+const EPOCHS: u32 = 400;
+/// Epochen ohne Korrekturen, danach Float, danach Fix
+const AUTONOMOUS_EPOCHS: u32 = 90;
+const FLOAT_EPOCHS: u32 = 105;
+/// Versatz der unkorrigierten Lösung [m]
+const AUTONOMOUS_OFFSET: (f64, f64) = (0.9, -1.3);
 const LAT: f64 = 48.831_234_5;
 const LON: f64 = 12.955_432_1;
 const HEIGHT: f64 = 368.912;
@@ -54,8 +58,25 @@ fn main() -> std::io::Result<()> {
     for i in 0..EPOCHS {
         let itow = START_TOW_MS + i * 1000;
         let fixed = i >= FLOAT_EPOCHS;
-        let spread = if fixed { 0.008 } else { 0.25 };
-        let (dn, de, dh) = (noise(i, 1) * spread, noise(i, 2) * spread, noise(i, 3) * spread * 1.8);
+        let autonomous = i < AUTONOMOUS_EPOCHS;
+        let spread = if fixed {
+            0.008
+        } else if autonomous {
+            1.2
+        } else {
+            0.25
+        };
+        let (mut dn, mut de, dh) = (
+            noise(i, 1) * spread,
+            noise(i, 2) * spread,
+            noise(i, 3) * spread * 1.8,
+        );
+        if autonomous {
+            // langsames Wandern wie bei einer Lösung ohne Korrekturen
+            let t = f64::from(i) / 15.0;
+            dn += AUTONOMOUS_OFFSET.1 + 0.8 * t.sin();
+            de += AUTONOMOUS_OFFSET.0 + 0.6 * (0.7 * t).cos();
+        }
         let lat = LAT + dn / 111_200.0;
         let lon = LON + de / 73_400.0;
         let h = HEIGHT + dh;
@@ -63,13 +84,39 @@ fn main() -> std::io::Result<()> {
         let mut pvt = [0u8; 92];
         put(&mut pvt, 0, &itow.to_le_bytes());
         pvt[20] = 3;
-        pvt[21] = 0x03 | if fixed { 2 << 6 } else { 1 << 6 };
+        pvt[21] = if autonomous {
+            0x01
+        } else {
+            0x03 | if fixed { 2 << 6 } else { 1 << 6 }
+        };
         pvt[23] = 24;
         put(&mut pvt, 24, &((lon * 1e7) as i32).to_le_bytes());
         put(&mut pvt, 28, &((lat * 1e7) as i32).to_le_bytes());
         put(&mut pvt, 32, &((h * 1e3) as i32).to_le_bytes());
-        put(&mut pvt, 40, &(if fixed { 12u32 } else { 320 }).to_le_bytes());
-        put(&mut pvt, 44, &(if fixed { 18u32 } else { 510 }).to_le_bytes());
+        put(
+            &mut pvt,
+            40,
+            &(if fixed {
+                12u32
+            } else if autonomous {
+                1500
+            } else {
+                320
+            })
+            .to_le_bytes(),
+        );
+        put(
+            &mut pvt,
+            44,
+            &(if fixed {
+                18u32
+            } else if autonomous {
+                2600
+            } else {
+                510
+            })
+            .to_le_bytes(),
+        );
         put(&mut pvt, 76, &135u16.to_le_bytes());
         data.extend(frame(0x01, 0x07, &pvt));
 
@@ -84,11 +131,22 @@ fn main() -> std::io::Result<()> {
         hp[26] = (mm.fract() * 10.0) as i8 as u8;
         data.extend(frame(0x01, 0x14, &hp));
 
-        let s = if fixed { 0.006 + noise(i, 4) * 0.002 } else { 0.15 };
+        let s = if fixed {
+            0.006 + noise(i, 4) * 0.002
+        } else if autonomous {
+            1.1
+        } else {
+            0.15
+        };
         let mut cov = [0u8; 64];
         put(&mut cov, 0, &itow.to_le_bytes());
         cov[5] = 1;
-        for (at, v) in [(16, s * s * 1.4), (20, s * s * 0.4), (28, s * s), (36, s * s * 3.0)] {
+        for (at, v) in [
+            (16, s * s * 1.4),
+            (20, s * s * 0.4),
+            (28, s * s),
+            (36, s * s * 3.0),
+        ] {
             put(&mut cov, at, &(v as f32).to_le_bytes());
         }
         data.extend(frame(0x01, 0x36, &cov));
@@ -111,9 +169,14 @@ fn main() -> std::io::Result<()> {
         for (n, &(g, sv, az, el)) in sats.iter().enumerate() {
             let tracked = el >= 6;
             let used = el >= 10 && n % 9 != 4;
-            let cno = if tracked { (28.0 + f64::from(el) * 0.25 + noise(i, n as u32) * 4.0) as u8 } else { 0 };
+            let cno = if tracked {
+                (28.0 + f64::from(el) * 0.25 + noise(i, n as u32) * 4.0) as u8
+            } else {
+                0
+            };
             let az = (az + (i / 40) as i16) % 360;
-            let flags: u32 = 7 | (u32::from(used) << 3) | (1 << 4) | (1 << 8) | (u32::from(used) << 17);
+            let flags: u32 =
+                7 | (u32::from(used) << 3) | (1 << 4) | (1 << 8) | (u32::from(used) << 17);
             sat.extend([g, sv, cno, el as u8]);
             sat.extend(az.to_le_bytes());
             sat.extend([0, 0]);
@@ -182,10 +245,17 @@ fn main() -> std::io::Result<()> {
         let nmea = |body: String| format!("${body}*{:02X}\r\n", checksum(&body));
         let utc = time.format("%H%M%S.00").to_string();
         let degmin = |v: f64, w: usize| format!("{:0w$}{:010.7}", v as u32, v.fract() * 60.0);
-        let quality = if fixed { 4 } else { 5 };
+        let quality = if fixed {
+            4
+        } else if autonomous {
+            1
+        } else {
+            5
+        };
+        let age = if autonomous { "" } else { "1.0" };
         data.extend(
             nmea(format!(
-                "GNGGA,{utc},{},N,{},E,{quality},12,0.55,{:.4},M,46.5000,M,1.0,0000",
+                "GNGGA,{utc},{},N,{},E,{quality},12,0.55,{:.4},M,46.5000,M,{age},0000",
                 degmin(lat, 2),
                 degmin(lon, 3),
                 h - 46.5
@@ -195,6 +265,9 @@ fn main() -> std::io::Result<()> {
         data.extend(nmea(format!("GNGST,{utc},0.8,,,,{s:.4},{s:.4},{:.4}", s * 1.7)).bytes());
     }
     std::fs::write(&path, &data)?;
-    println!("{path}: {} Byte, {EPOCHS} Epochen (erfundene Daten)", data.len());
+    println!(
+        "{path}: {} Byte, {EPOCHS} Epochen (erfundene Daten)",
+        data.len()
+    );
     Ok(())
 }

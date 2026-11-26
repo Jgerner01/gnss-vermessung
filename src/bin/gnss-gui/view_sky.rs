@@ -55,7 +55,10 @@ fn counts(st: &State, mask: f64) -> BTreeMap<u8, Count> {
     }
     // sichtbare Satelliten aus der Bahndatenbank, deren Richtung NAV-SAT nicht nennt
     for o in st.orbits.iter().filter(|o| o.visibility >= 2) {
-        let known = st.sats.iter().any(|s| s.gnss == o.gnss && s.sv == o.sv && s.elev.is_some());
+        let known = st
+            .sats
+            .iter()
+            .any(|s| s.gnss == o.gnss && s.sv == o.sv && s.elev.is_some());
         if !known {
             m.entry(o.gnss).or_default().possible.insert(o.sv);
         }
@@ -64,7 +67,16 @@ fn counts(st: &State, mask: f64) -> BTreeMap<u8, Count> {
 }
 
 fn describe(s: &Sat) -> String {
-    let source = ["keine", "Ephemeride", "Almanach", "AssistNow offline", "AssistNow autonom", "sonstige", "sonstige", "sonstige"];
+    let source = [
+        "keine",
+        "Ephemeride",
+        "Almanach",
+        "AssistNow offline",
+        "AssistNow autonom",
+        "sonstige",
+        "sonstige",
+        "sonstige",
+    ];
     format!(
         "{} ({})\nAzimut {:.0}°, Elevation {}°\nC/N0 {} dBHz\n{}\nBahndaten: {}\nGesundheit: {}",
         sat_name(s.gnss, s.sv),
@@ -72,7 +84,15 @@ fn describe(s: &Sat) -> String {
         s.azim,
         opt(s.elev, 0),
         s.cno,
-        if s.used && s.rtcm_used { "verwendet, mit RTCM-Korrektur" } else if s.used { "verwendet" } else if s.cno > 0 { "empfangen" } else { "kein Signal" },
+        if s.used && s.rtcm_used {
+            "verwendet, mit RTCM-Korrektur"
+        } else if s.used {
+            "verwendet"
+        } else if s.cno > 0 {
+            "empfangen"
+        } else {
+            "kein Signal"
+        },
         source[usize::from(s.orbit_source.min(7))],
         ["unbekannt", "gesund", "krank", "unbekannt"][usize::from(s.health.min(3))],
     )
@@ -91,15 +111,38 @@ fn skyplot(ui: &mut Ui, st: &State, view: &SkyView, mask: f64, size: f32) {
     let text = ui.visuals().text_color();
     // Bereich unter der Elevationsmaske tönen
     let inner = radius * (90.0 - mask as f32) / 90.0;
-    painter.circle_stroke(center, (radius + inner) / 2.0, Stroke::new(radius - inner, Color32::from_rgba_unmultiplied(128, 128, 128, 35)));
+    painter.circle_stroke(
+        center,
+        (radius + inner) / 2.0,
+        Stroke::new(
+            radius - inner,
+            Color32::from_rgba_unmultiplied(128, 128, 128, 35),
+        ),
+    );
     for elev in [0.0_f32, 30.0, 60.0] {
-        painter.circle_stroke(center, radius * (90.0 - elev) / 90.0, Stroke::new(1.0, grid));
-        painter.text(center + vec2(3.0, -radius * (90.0 - elev) / 90.0), Align2::LEFT_TOP, format!("{elev:.0}°"), FontId::proportional(10.0), grid);
+        painter.circle_stroke(
+            center,
+            radius * (90.0 - elev) / 90.0,
+            Stroke::new(1.0, grid),
+        );
+        painter.text(
+            center + vec2(3.0, -radius * (90.0 - elev) / 90.0),
+            Align2::LEFT_TOP,
+            format!("{elev:.0}°"),
+            FontId::proportional(10.0),
+            grid,
+        );
     }
     for (azim, name) in [(0.0, "N"), (90.0, "O"), (180.0, "S"), (270.0, "W")] {
         painter.line_segment([center, pos(azim, 0.0)], Stroke::new(0.5, grid));
         let a = f32::to_radians(azim as f32);
-        painter.text(center + vec2(a.sin(), -a.cos()) * (radius + 10.0), Align2::CENTER_CENTER, name, FontId::proportional(14.0), text);
+        painter.text(
+            center + vec2(a.sin(), -a.cos()) * (radius + 10.0),
+            Align2::CENTER_CENTER,
+            name,
+            FontId::proportional(14.0),
+            text,
+        );
     }
     if view.trails {
         for ((gnss, _), trail) in &st.trails {
@@ -111,7 +154,9 @@ fn skyplot(ui: &mut Ui, st: &State, view: &SkyView, mask: f64, size: f32) {
     }
     let mut hovered: Option<(f32, &Sat)> = None;
     for s in &st.sats {
-        let Some(elev) = s.elev.filter(|e| *e >= 0.0) else { continue };
+        let Some(elev) = s.elev.filter(|e| *e >= 0.0) else {
+            continue;
+        };
         let p = pos(s.azim, elev);
         let color = if elev < mask { STALE } else { system(s.gnss).2 };
         // gefüllt = verwendet, halb = empfangen, Ring = kein Signal
@@ -123,7 +168,13 @@ fn skyplot(ui: &mut Ui, st: &State, view: &SkyView, mask: f64, size: f32) {
                 painter.circle_filled(p, 3.5, color);
             }
         }
-        painter.text(p + vec2(0.0, -9.0), Align2::CENTER_BOTTOM, sat_name(s.gnss, s.sv), FontId::proportional(10.0), text);
+        painter.text(
+            p + vec2(0.0, -9.0),
+            Align2::CENTER_BOTTOM,
+            sat_name(s.gnss, s.sv),
+            FontId::proportional(10.0),
+            text,
+        );
         if let Some(m) = resp.hover_pos() {
             let d = m.distance(p);
             if d < HOVER_RADIUS && hovered.is_none_or(|h| d < h.0) {
@@ -139,56 +190,105 @@ fn skyplot(ui: &mut Ui, st: &State, view: &SkyView, mask: f64, size: f32) {
 fn signal_bars(ui: &mut Ui, st: &State, height: f32) {
     ui.strong("Signalstärke C/N0 [dBHz]  (gefüllt = verwendet, Umriss = nur empfangen)");
     // je Signal ein Balken; ohne NAV-SIG je Satellit
-    let mut bars: Vec<(u8, u8, u8, u8, bool)> = st.signals.iter().filter(|s| s.cno > 0).map(|s| (s.gnss, s.sv, s.sig, s.cno, s.used)).collect();
+    let mut bars: Vec<(u8, u8, u8, u8, bool)> = st
+        .signals
+        .iter()
+        .filter(|s| s.cno > 0)
+        .map(|s| (s.gnss, s.sv, s.sig, s.cno, s.used))
+        .collect();
     if bars.is_empty() {
-        bars = st.sats.iter().filter(|s| s.cno > 0).map(|s| (s.gnss, s.sv, 0, s.cno, s.used)).collect();
+        bars = st
+            .sats
+            .iter()
+            .filter(|s| s.cno > 0)
+            .map(|s| (s.gnss, s.sv, 0, s.cno, s.used))
+            .collect();
     }
     bars.sort_unstable();
-    egui::ScrollArea::horizontal().id_salt("bars").show(ui, |ui| {
-        let width = 13.0;
-        let total = (bars.len() as f32 * width + 30.0).max(ui.available_width());
-        let (resp, painter) = ui.allocate_painter(vec2(total, height), Sense::hover());
-        let r = resp.rect;
-        let base = r.bottom() - 30.0;
-        let scale = (base - r.top()) / CNO_MAX;
-        let grid = ui.visuals().weak_text_color();
-        for level in [CNO_WEAK, CNO_GOOD] {
-            let y = base - f32::from(level) * scale;
-            painter.hline(r.x_range(), y, Stroke::new(0.5, grid));
-            painter.text(Pos2::new(r.left(), y), Align2::LEFT_BOTTOM, level.to_string(), FontId::proportional(10.0), grid);
-        }
-        let mut previous = None;
-        let mut hover = None;
-        for (i, &(gnss, sv, sig, cno, used)) in bars.iter().enumerate() {
-            let x = r.left() + 22.0 + i as f32 * width;
-            let color = system(gnss).2;
-            let bar = Rect::from_min_max(Pos2::new(x, base - f32::from(cno).min(CNO_MAX) * scale), Pos2::new(x + width - 3.0, base));
-            if used {
-                painter.rect_filled(bar, 1.0, color);
-            } else {
-                painter.rect_stroke(bar, 1.0, Stroke::new(1.0, color), egui::StrokeKind::Inside);
+    egui::ScrollArea::horizontal()
+        .id_salt("bars")
+        .show(ui, |ui| {
+            let width = 13.0;
+            let total = (bars.len() as f32 * width + 30.0).max(ui.available_width());
+            let (resp, painter) = ui.allocate_painter(vec2(total, height), Sense::hover());
+            let r = resp.rect;
+            let base = r.bottom() - 30.0;
+            let scale = (base - r.top()) / CNO_MAX;
+            let grid = ui.visuals().weak_text_color();
+            for level in [CNO_WEAK, CNO_GOOD] {
+                let y = base - f32::from(level) * scale;
+                painter.hline(r.x_range(), y, Stroke::new(0.5, grid));
+                painter.text(
+                    Pos2::new(r.left(), y),
+                    Align2::LEFT_BOTTOM,
+                    level.to_string(),
+                    FontId::proportional(10.0),
+                    grid,
+                );
             }
-            if previous != Some((gnss, sv)) {
-                let label = sat_name(gnss, sv);
-                // Kennung senkrecht in zwei Zeilen
-                painter.text(Pos2::new(x, base + 2.0), Align2::LEFT_TOP, &label[..1], FontId::proportional(10.0), color);
-                painter.text(Pos2::new(x - 1.0, base + 14.0), Align2::LEFT_TOP, &label[1..], FontId::proportional(9.0), color);
-                previous = Some((gnss, sv));
+            let mut previous = None;
+            let mut hover = None;
+            for (i, &(gnss, sv, sig, cno, used)) in bars.iter().enumerate() {
+                let x = r.left() + 22.0 + i as f32 * width;
+                let color = system(gnss).2;
+                let bar = Rect::from_min_max(
+                    Pos2::new(x, base - f32::from(cno).min(CNO_MAX) * scale),
+                    Pos2::new(x + width - 3.0, base),
+                );
+                if used {
+                    painter.rect_filled(bar, 1.0, color);
+                } else {
+                    painter.rect_stroke(
+                        bar,
+                        1.0,
+                        Stroke::new(1.0, color),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+                if previous != Some((gnss, sv)) {
+                    let label = sat_name(gnss, sv);
+                    // Kennung senkrecht in zwei Zeilen
+                    painter.text(
+                        Pos2::new(x, base + 2.0),
+                        Align2::LEFT_TOP,
+                        &label[..1],
+                        FontId::proportional(10.0),
+                        color,
+                    );
+                    painter.text(
+                        Pos2::new(x - 1.0, base + 14.0),
+                        Align2::LEFT_TOP,
+                        &label[1..],
+                        FontId::proportional(9.0),
+                        color,
+                    );
+                    previous = Some((gnss, sv));
+                }
+                if resp
+                    .hover_pos()
+                    .is_some_and(|p| p.x >= x && p.x < x + width)
+                {
+                    hover = Some(format!(
+                        "{} Signal {sig}: {cno} dBHz{}",
+                        sat_name(gnss, sv),
+                        if used { ", verwendet" } else { "" }
+                    ));
+                }
             }
-            if resp.hover_pos().is_some_and(|p| p.x >= x && p.x < x + width) {
-                hover = Some(format!("{} Signal {sig}: {cno} dBHz{}", sat_name(gnss, sv), if used { ", verwendet" } else { "" }));
+            if let Some(h) = hover {
+                resp.on_hover_text_at_pointer(h);
             }
-        }
-        if let Some(h) = hover {
-            resp.on_hover_text_at_pointer(h);
-        }
-    });
+        });
 }
 
 pub fn show(ui: &mut Ui, st: &State, view: &mut SkyView, s: &mut Settings) {
     ui.horizontal(|ui| {
         ui.label("Elevationsmaske der Anzeige");
-        ui.add(egui::Slider::new(&mut s.display_mask, 0.0..=45.0).suffix("°").integer());
+        ui.add(
+            egui::Slider::new(&mut s.display_mask, 0.0..=45.0)
+                .suffix("°")
+                .integer(),
+        );
         ui.checkbox(&mut view.trails, "Bahnspuren");
     });
     egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
@@ -266,12 +366,24 @@ pub fn show(ui: &mut Ui, st: &State, view: &mut SkyView, s: &mut Settings) {
 fn dop_row(ui: &mut Ui, name: &str, n: Option<usize>, d: Option<Dop>) {
     ui.label(name);
     ui.monospace(n.map_or_else(String::new, |n| n.to_string()));
-    for v in [d.map(|d| d.g), d.map(|d| d.p), d.map(|d| d.h), d.map(|d| d.v), d.map(|d| d.t)] {
+    for v in [
+        d.map(|d| d.g),
+        d.map(|d| d.p),
+        d.map(|d| d.h),
+        d.map(|d| d.v),
+        d.map(|d| d.t),
+    ] {
         ui.monospace(opt(v, 2));
     }
     match d {
         Some(d) => {
-            let color = if d.g < 4.0 { GOOD } else if d.g < 6.0 { WARN } else { BAD };
+            let color = if d.g < 4.0 {
+                GOOD
+            } else if d.g < 6.0 {
+                WARN
+            } else {
+                BAD
+            };
             ui.colored_label(color, dop::rating(d.g));
         }
         None => {
@@ -284,7 +396,11 @@ fn dop_row(ui: &mut Ui, name: &str, n: Option<usize>, d: Option<Dop>) {
 pub fn show_dop(ui: &mut Ui, st: &State, anim: &mut DopAnim, s: &mut Settings) {
     ui.horizontal(|ui| {
         ui.label("Elevationsmaske");
-        ui.add(egui::Slider::new(&mut s.display_mask, 0.0..=45.0).suffix("°").integer());
+        ui.add(
+            egui::Slider::new(&mut s.display_mask, 0.0..=45.0)
+                .suffix("°")
+                .integer(),
+        );
         ui.label("Uhrenmodell");
         ui.selectable_value(&mut s.clock_per_system, false, "gemeinsame Uhr");
         ui.selectable_value(&mut s.clock_per_system, true, "Uhr je System");

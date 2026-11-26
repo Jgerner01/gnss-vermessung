@@ -7,8 +7,13 @@ use crate::demux::Item;
 use crate::dop;
 use crate::measure::Measurement;
 use crate::nmea::{self, Gga, Sentence};
+use crate::ntrip::Direction;
 use crate::rtcm::RtcmScanner;
-use crate::ubxmsg::{self, Cov, Dop, HpPos, Msg, NavPvt, Orbit, RfBlock, Sat, Signal, TimeGps, TimeLs, TimeUtc};
+use crate::rtcm_decode::Content;
+use crate::spp::{self, Ephemerides, Observation};
+use crate::ubxmsg::{
+    self, Cov, Dop, HpPos, Msg, NavPvt, Orbit, RfBlock, Sat, Signal, TimeGps, TimeLs, TimeUtc,
+};
 use chrono::{DateTime, Local, Utc};
 use std::collections::{BTreeMap, VecDeque};
 use std::time::Instant;
@@ -98,7 +103,11 @@ pub fn ellipse(nn: f64, ee: f64, ne: f64) -> (f64, f64, f64) {
     let mean = (nn + ee) / 2.0;
     let r = ((nn - ee) / 2.0).hypot(ne);
     let azimuth = 0.5 * (2.0 * ne).atan2(nn - ee);
-    ((mean + r).max(0.0).sqrt(), (mean - r).max(0.0).sqrt(), azimuth.to_degrees().rem_euclid(180.0))
+    (
+        (mean + r).max(0.0).sqrt(),
+        (mean - r).max(0.0).sqrt(),
+        azimuth.to_degrees().rem_euclid(180.0),
+    )
 }
 
 #[derive(Default)]
@@ -117,7 +126,10 @@ impl Assembler {
             return None;
         }
         let rest = if self.emitted { None } else { self.build() };
-        *self = Assembler { itow, ..Default::default() };
+        *self = Assembler {
+            itow,
+            ..Default::default()
+        };
         rest
     }
 
@@ -194,7 +206,13 @@ impl RawLog {
         s.last = Some(now);
         self.next_seq += 1;
         let time = Local::now().format("%H:%M:%S%.3f").to_string();
-        self.entries.push_back(RawEntry { seq: self.next_seq, time, kind, name, data });
+        self.entries.push_back(RawEntry {
+            seq: self.next_seq,
+            time,
+            kind,
+            name,
+            data,
+        });
         while self.entries.len() > RAW_CAPACITY {
             self.entries.pop_front();
         }
@@ -254,6 +272,8 @@ pub struct NtripState {
     pub reconnects: u32,
     pub last_error: Option<String>,
     pub scanner: RtcmScanner,
+    /// ausgewerteter Inhalt der Korrekturdaten
+    pub content: Content,
     /// Byte seit Beginn der laufenden Sekunde und zuletzt ermittelte Rate
     window_bytes: u64,
     window_start: Option<Instant>,
@@ -274,6 +294,26 @@ impl NtripState {
             self.window_start = Some(Instant::now());
         }
     }
+}
+
+/// Abweichung der aus den SAPOS-Codemessungen berechneten Position vom Sollort der Station.
+#[derive(Debug, Clone, Copy)]
+pub struct StationFix {
+    pub tow_ms: u32,
+    pub east: f64,
+    pub north: f64,
+    pub up: f64,
+    pub sats: usize,
+}
+
+/// Eintrag im Protokoll der Kommunikation mit dem Caster.
+#[derive(Debug, Clone)]
+pub struct CommEntry {
+    pub time: String,
+    pub direction: Direction,
+    /// Eintrag beschreibt empfangene Korrekturdaten
+    pub data: bool,
+    pub text: String,
 }
 
 /// Verwendung der Korrekturnachrichten laut Empfänger (RXM-RTCM).
@@ -317,6 +357,16 @@ pub struct State {
     pub fix_since: Option<Instant>,
     pub fix_losses: u32,
     pub ntrip: NtripState,
+    /// GPS-Bahndaten aus dem Empfänger
+    pub ephemerides: Ephemerides,
+    /// Fehler der aus SAPOS-Codemessungen berechneten Stationsposition
+    pub station_track: VecDeque<StationFix>,
+    pub station_status: String,
+    last_range_epoch: u64,
+    /// Protokoll der SAPOS-Kommunikation (bleibt über Neuverbindungen erhalten)
+    pub comm: VecDeque<CommEntry>,
+    /// Mitschnitt der empfangenen RTCM-Bytes (Datei, Pfad, Größe)
+    pub rtcm_file: Option<(std::fs::File, std::path::PathBuf, u64)>,
     pub rtcm_feedback: BTreeMap<u16, RtcmFeedback>,
     pub acks: VecDeque<(u8, u8, bool)>,
     pub config_log: Vec<(String, Option<bool>)>,
@@ -331,6 +381,80 @@ pub struct State {
 }
 
 impl State {
+    pub fn comm_log(&mut self, direction: Direction, data: bool, text: impl Into<String>) {
+        let time = Local::now().format("%H:%M:%S%.3f").to_string();
+        self.comm.push_back(CommEntry {
+            time,
+            direction,
+            data,
+            text: text.into(),
+        });
+        while self.comm.len() > COMM_CAPACITY {
+            self.comm.pop_front();
+        }
+    }
+
+    /// Verarbeitet einen Block Korrekturdaten: Statistik, Auswertung, Protokoll, Mitschnitt.
+    pub fn corrections(&mut self, bytes: &[u8]) {
+        self.ntrip.count(bytes.len());
+        if let Some((file, _, size)) = self.rtcm_file.as_mut() {
+            match std::io::Write::write_all(file, bytes) {
+                Ok(()) => *size += bytes.len() as u64,
+                Err(e) => {
+                    self.rtcm_file = None;
+                    self.event(format!("RTCM-Mitschnitt beendet: {e}"));
+                }
+            }
+        }
+        let frames = self.ntrip.scanner.feed_frames(bytes);
+        let mut numbers = Vec::new();
+        for payload in frames {
+            numbers.push(((u16::from(payload[0]) << 4) | u16::from(payload[1] >> 4)).to_string());
+            let line = self.ntrip.content.apply(&payload);
+            self.comm_log(Direction::Received, true, line);
+        }
+        self.station_solution();
+        if !numbers.is_empty() {
+            self.raw.push(
+                RawKind::Rtcm,
+                format!("RTCM {}", numbers.join(",")),
+                bytes.to_vec(),
+            );
+        }
+    }
+
+    /// Berechnet die Stationsposition aus neuen Codemessungen.
+    fn station_solution(&mut self) {
+        let content = &self.ntrip.content;
+        if content.range_epochs == self.last_range_epoch {
+            return;
+        }
+        self.last_range_epoch = content.range_epochs;
+        let (Some(station), Some(epoch)) = (&content.station, &content.gps_ranges) else {
+            self.station_status = "Warte auf Stationsposition (1005/1006) und GPS-Messungen (MSM)".into();
+            return;
+        };
+        let obs: Vec<Observation> = epoch.ranges.iter().map(|&(prn, pseudorange)| Observation { prn, pseudorange }).collect();
+        let with_orbit = obs.iter().filter(|o| self.ephemerides.gps.contains_key(&o.prn)).count();
+        let tow_s = f64::from(epoch.tow_ms) / 1000.0;
+        match spp::solve(&obs, tow_s, &self.ephemerides.gps, station.ecef) {
+            Some(sol) => {
+                let d = spp::enu(station.ecef, sol.ecef);
+                self.station_status = format!("Stationslösung aus {} GPS-Satelliten", sol.used);
+                self.station_track.push_back(StationFix { tow_ms: epoch.tow_ms, east: d[0], north: d[1], up: d[2], sats: sol.used });
+                while self.station_track.len() > HISTORY_CAPACITY {
+                    self.station_track.pop_front();
+                }
+            }
+            None => {
+                self.station_status = format!(
+                    "Zu wenige GPS-Satelliten für die Stationslösung: {} Messungen, {with_orbit} mit Bahndaten (Bahndaten kommen alle 30 s)",
+                    obs.len()
+                );
+            }
+        }
+    }
+
     pub fn event(&mut self, text: impl Into<String>) {
         let line = format!("{}  {}", Local::now().format("%H:%M:%S"), text.into());
         self.events.push_front(line);
@@ -339,7 +463,10 @@ impl State {
 
     /// GGA-Meldung, sofern sie nicht älter als `max_age` ist.
     pub fn fresh_gga(&self, max_age: std::time::Duration) -> Option<&Gga> {
-        self.gga.as_ref().filter(|(_, t)| t.elapsed() <= max_age).map(|(g, _)| g)
+        self.gga
+            .as_ref()
+            .filter(|(_, t)| t.elapsed() <= max_age)
+            .map(|(g, _)| g)
     }
 
     pub fn is_stale(&self) -> bool {
@@ -349,7 +476,10 @@ impl State {
     pub fn apply(&mut self, item: Item) {
         match item {
             Item::Nmea(line) => {
-                let kind = line.get(1..line.find(',').unwrap_or(1)).unwrap_or("NMEA").to_string();
+                let kind = line
+                    .get(1..line.find(',').unwrap_or(1))
+                    .unwrap_or("NMEA")
+                    .to_string();
                 if let Ok(Sentence::Gga(g)) = nmea::parse(&line) {
                     self.gga = Some((g, Instant::now()));
                 }
@@ -357,7 +487,9 @@ impl State {
             }
             Item::Junk(data) => self.raw.push(RawKind::Junk, "unbekannt".into(), data),
             Item::Ubx { class, id, raw } => {
-                let msg = raw.get(6..raw.len() - 2).and_then(|p| ubxmsg::decode(class, id, p));
+                let msg = raw
+                    .get(6..raw.len() - 2)
+                    .and_then(|p| ubxmsg::decode(class, id, p));
                 self.raw.push(RawKind::Ubx, ubxmsg::name(class, id), raw);
                 if let Some(m) = msg {
                     self.apply_msg(m);
@@ -384,9 +516,11 @@ impl State {
             Msg::TimeGps(t) => self.time_gps = Some(t),
             Msg::TimeUtc(t) => {
                 // Näherung: enthält die Übertragungsverzögerung der Schnittstelle
-                self.pc_offset_ms = crate::gtime::utc_datetime(&t).filter(|_| !self.replay).map(|u: DateTime<Utc>| {
-                    (Utc::now() - u).num_microseconds().unwrap_or(0) as f64 / 1000.0
-                });
+                self.pc_offset_ms = crate::gtime::utc_datetime(&t).filter(|_| !self.replay).map(
+                    |u: DateTime<Utc>| {
+                        (Utc::now() - u).num_microseconds().unwrap_or(0) as f64 / 1000.0
+                    },
+                );
                 self.time_utc = Some((t, Instant::now()));
             }
             Msg::TimeLs(t) => self.time_ls = Some(t),
@@ -405,7 +539,13 @@ impl State {
                 }
             }
             Msg::Rf(r) => self.rf = r,
-            Msg::Version { software, hardware, extensions } => self.version = Some((software, hardware, extensions)),
+            Msg::Sfrbx { gnss: 0, sv, words } => self.ephemerides.add_gps_words(sv, &words),
+            Msg::Sfrbx { .. } => {}
+            Msg::Version {
+                software,
+                hardware,
+                extensions,
+            } => self.version = Some((software, hardware, extensions)),
             Msg::Ack { class, id, ok } => self.acks.push_back((class, id, ok)),
             Msg::ValGet(v) => self.readback = v,
         }
@@ -444,7 +584,11 @@ impl State {
             used: s.num_sv,
             receiver_dop: self.receiver_dop,
             computed_dop: self.computed_dop,
-            rate: if self.ntrip.phase == NtripPhase::Active { self.ntrip.rate } else { 0.0 },
+            rate: if self.ntrip.phase == NtripPhase::Active {
+                self.ntrip.rate
+            } else {
+                0.0
+            },
             pc_offset_ms: self.pc_offset_ms,
         });
         while self.history.len() > HISTORY_CAPACITY {
@@ -464,7 +608,10 @@ impl State {
     }
 
     fn update_trails(&mut self, itow: u32, sats: &[Sat]) {
-        if self.last_trail_itow.is_some_and(|l| itow.abs_diff(l) < TRAIL_INTERVAL_MS) {
+        if self
+            .last_trail_itow
+            .is_some_and(|l| itow.abs_diff(l) < TRAIL_INTERVAL_MS)
+        {
             return;
         }
         self.last_trail_itow = Some(itow);
@@ -487,9 +634,33 @@ mod tests {
     #[test]
     fn epochs_are_joined_by_itow() {
         let mut s = State::default();
-        let pvt = |itow| Msg::Pvt(NavPvt { itow, fix_type: 3, fix_ok: true, carrier: 2, ..Default::default() });
-        let hp = |itow| Msg::HpPos(HpPos { itow, valid: true, lat: 48.5, ..Default::default() });
-        let cov = |itow| Msg::Cov(Cov { itow, valid: true, nn: 1e-4, ee: 1e-4, dd: 4e-4, ne: 0.0 });
+        let pvt = |itow| {
+            Msg::Pvt(NavPvt {
+                itow,
+                fix_type: 3,
+                fix_ok: true,
+                carrier: 2,
+                ..Default::default()
+            })
+        };
+        let hp = |itow| {
+            Msg::HpPos(HpPos {
+                itow,
+                valid: true,
+                lat: 48.5,
+                ..Default::default()
+            })
+        };
+        let cov = |itow| {
+            Msg::Cov(Cov {
+                itow,
+                valid: true,
+                nn: 1e-4,
+                ee: 1e-4,
+                dd: 4e-4,
+                ne: 0.0,
+            })
+        };
         s.apply_msg(pvt(1000));
         s.apply_msg(hp(1000));
         assert!(s.solution.is_none());

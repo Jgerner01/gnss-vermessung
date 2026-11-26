@@ -58,6 +58,8 @@ pub struct Settings {
     pub height_mode: HeightMode,
     pub geoid_file: String,
     pub zeta: f64,
+    /// Höhe DHHN2016 aus den SAPOS-Transformationsnachrichten (hat Vorrang vor `height_mode`)
+    pub sapos_transform: bool,
     // Ausgabe
     pub output: String,
     pub project: String,
@@ -112,6 +114,7 @@ impl Default for Settings {
             height_mode: HeightMode::Ellipsoidal,
             geoid_file: String::new(),
             zeta: 0.0,
+            sapos_transform: false,
             output: output.display().to_string(),
             project: String::new(),
             operator: String::new(),
@@ -143,7 +146,11 @@ impl Settings {
     }
 
     pub fn path() -> PathBuf {
-        std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_default().join(APP_NAME).join("settings.toml")
+        std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_default()
+            .join(APP_NAME)
+            .join("settings.toml")
     }
 
     /// Lädt die Einstellungen; eine fehlende Datei ergibt die Vorgaben.
@@ -161,7 +168,8 @@ impl Settings {
         if let Some(d) = p.parent() {
             std::fs::create_dir_all(d)?;
         }
-        std::fs::write(&p, toml::to_string_pretty(self)?).with_context(|| format!("{} nicht schreibbar", p.display()))
+        std::fs::write(&p, toml::to_string_pretty(self)?)
+            .with_context(|| format!("{} nicht schreibbar", p.display()))
     }
 }
 
@@ -169,7 +177,10 @@ pub fn load_password(user: &str) -> Option<String> {
     if user.is_empty() {
         return None;
     }
-    keyring::Entry::new(KEYRING_SERVICE, user).ok()?.get_password().ok()
+    keyring::Entry::new(KEYRING_SERVICE, user)
+        .ok()?
+        .get_password()
+        .ok()
 }
 
 pub fn save_password(user: &str, password: &str) -> Result<()> {
@@ -187,7 +198,10 @@ mod tests {
 
     #[test]
     fn roundtrip_and_missing_fields() {
-        let s = Settings { user: "abc".into(), ..Default::default() };
+        let s = Settings {
+            user: "abc".into(),
+            ..Default::default()
+        };
         let t = toml::to_string_pretty(&s).unwrap();
         assert!(!t.to_lowercase().contains("passw"));
         assert_eq!(toml::from_str::<Settings>(&t).unwrap().user, "abc");
