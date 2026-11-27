@@ -11,6 +11,7 @@ use crate::view_ntrip::NtripView;
 use crate::view_raw::{self, RawView};
 use crate::view_sky::{self, SkyView};
 use crate::view_update::{self, Updater};
+use crate::view_wizard::{self, Wizard};
 use crate::widgets::*;
 use crate::{view_ntrip, view_status, view_time};
 use chrono::Local;
@@ -20,7 +21,7 @@ use gnss_vermessung::engine::{Engine, Source};
 use gnss_vermessung::export;
 use gnss_vermessung::height::{Grid, HeightModel};
 use gnss_vermessung::measure::{Measurement, PointRequest};
-use gnss_vermessung::model::{Fix, State};
+use gnss_vermessung::model::{Fix, NtripPhase, State};
 use gnss_vermessung::ntrip::NtripConfig;
 use gnss_vermessung::settings::{self, HeightMode, Settings};
 use gnss_vermessung::{survey, ubx, update, version};
@@ -34,6 +35,9 @@ const SIDE_WIDTH: f32 = 250.0;
 const REPLAY_SPEEDS: [f64; 4] = [1.0, 2.0, 10.0, 50.0];
 /// Wartezeit je Reiter bei den Bildschirmfotos
 const SHOT_DELAY: Duration = Duration::from_millis(2500);
+/// bis zu dieser Bildschirmauflösung (physische Pixel) startet das Programm maximiert
+const FULLSCREEN_MAX_WIDTH: f32 = 1920.0;
+const FULLSCREEN_MAX_HEIGHT: f32 = 1080.0;
 
 #[derive(Default)]
 pub struct Start {
@@ -106,6 +110,10 @@ pub enum Action {
     SearchUpdate,
     DownloadUpdate,
     InstallUpdate,
+    /// Einrichtungsassistent: zum Schritt springen (startet ihn bei Bedarf)
+    WizardGoto(usize),
+    WizardFinish,
+    WizardClose,
 }
 
 type Sourcetable = Result<Vec<(String, String)>, String>;
@@ -149,6 +157,11 @@ pub struct App {
     close_confirmed: bool,
     last_fix: Fix,
     shots: Option<Shots>,
+    wizard: Wizard,
+    /// Fenstergröße an den Bildschirm angepasst (einmalig nach dem Start)
+    window_fitted: bool,
+    /// Arbeitsbereich zwischen den Panels (Lage der Dialogfenster)
+    work_area: egui::Rect,
 }
 
 #[cfg(windows)]
@@ -174,6 +187,8 @@ const TONE_DONE: &[(u32, u32)] = &[(1000, 100), (1000, 100), (1500, 200)];
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, start: Start) -> Self {
+        // erster Programmstart: noch keine Einstellungsdatei vorhanden
+        let first_start = !Settings::path().exists();
         let (settings, message) = match Settings::load() {
             Ok(s) => (s, None),
             Err(e) => (
@@ -228,8 +243,14 @@ impl App {
             last_fix: Fix::None,
             shots,
             settings,
+            wizard: Wizard::default(),
+            window_fitted: false,
+            work_area: egui::Rect::NOTHING,
         };
         app.reload_points();
+        if first_start && app.shots.is_none() {
+            app.wizard_goto(0);
+        }
         if app.settings.check_updates && app.shots.is_none() {
             app.updater.search(&cc.egui_ctx);
         }
@@ -239,6 +260,31 @@ impl App {
             app.connect(&cc.egui_ctx);
         }
         app
+    }
+
+    /// Einrichtungsassistent: Schritt aufrufen und den passenden Konfigurationsreiter zeigen.
+    fn wizard_goto(&mut self, step: usize) {
+        self.config.tab = self.wizard.goto(step);
+        self.tab = Tab::Config;
+        if self.config.tab == ConfigTab::Port {
+            self.config.ports = view_config::list_ports();
+        }
+    }
+
+    /// Startet bei FullHD oder kleiner maximiert (Vergleich in physischen Pixeln,
+    /// damit z. B. ein 4K-Bildschirm mit 200 % Skalierung nicht als FullHD gilt).
+    fn fit_window(&mut self, ctx: &egui::Context) {
+        if self.window_fitted || self.shots.is_some() {
+            return;
+        }
+        let (monitor, ppp) = ctx.input(|i| (i.viewport().monitor_size, i.pixels_per_point));
+        // die Bildschirmgröße steht erst nach dem ersten Bild fest
+        let Some(monitor) = monitor.filter(|m| m.x > 0.0 && m.y > 0.0) else { return };
+        self.window_fitted = true;
+        let physical = monitor * ppp;
+        if physical.x <= FULLSCREEN_MAX_WIDTH && physical.y <= FULLSCREEN_MAX_HEIGHT {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+        }
     }
 
     fn info(&mut self, text: impl Into<String>) {
@@ -834,6 +880,16 @@ impl App {
                 Err(e) => self.error(format!("{e:#}")),
             },
             Action::AskDefaults => self.confirm_defaults = true,
+            Action::WizardGoto(step) => self.wizard_goto(step),
+            Action::WizardFinish => {
+                self.wizard.active = false;
+                self.tab = Tab::Status;
+                self.info("Schnelleinrichtung abgeschlossen");
+            }
+            Action::WizardClose => {
+                self.wizard.active = false;
+                self.info("Schnelleinrichtung abgebrochen");
+            }
             Action::FetchSourcetable => {
                 let cfg = self.ntrip_config();
                 let (tx, rx) = mpsc::channel();
@@ -1061,6 +1117,10 @@ impl App {
                 }
             });
             ui.menu_button("Hilfe", |ui| {
+                if item(ui, "Schnelleinrichtung …", true) {
+                    actions.push(Action::WizardGoto(0));
+                }
+                ui.separator();
                 if item(ui, "Nach Updates suchen", true) {
                     self.tab = Tab::Help;
                     actions.push(Action::SearchUpdate);
@@ -1090,11 +1150,21 @@ impl App {
                 }
             }
             ui.separator();
-            ui.label(format!(
-                "SAPOS {} {:.1} kB/s",
-                st.ntrip.phase.label(),
-                st.ntrip.rate / 1024.0
-            ));
+            // SAPOS-Feld: grün bei Verbindung, sonst rot mit Hinweis zum Einschalten
+            let sapos_active = st.ntrip.phase == NtripPhase::Active;
+            let sapos = ui.colored_label(
+                if sapos_active { GOOD } else { BAD },
+                format!("● SAPOS {} {:.1} kB/s", st.ntrip.phase.label(), st.ntrip.rate / 1024.0),
+            );
+            if !sapos_active {
+                sapos.on_hover_text(
+                    "SAPOS ist nicht verbunden. Einschalten über:\n\
+                     • Reiter „Korrekturdaten“ → Button „SAPOS verbinden“\n\
+                     • Menü Verbindung → SAPOS starten\n\
+                     • automatisch: Konfiguration → SAPOS → „Beim Verbinden SAPOS starten“\n\
+                     Voraussetzung: Empfänger verbunden (F5), Zugangsdaten unter Konfiguration → SAPOS.",
+                );
+            }
             if let Some(s) = &st.solution {
                 ui.separator();
                 ui.colored_label(fix_color(s.fix), s.fix.label());
@@ -1129,7 +1199,7 @@ impl App {
 
     fn dialogs(&mut self, ctx: &egui::Context) {
         if self.confirm_defaults {
-            egui::Window::new("Werkseinstellungen").collapsible(false).show(ctx, |ui| {
+            dialog(ctx, self.work_area, "Werkseinstellungen").show(ctx, |ui| {
                 ui.label("Alle Einstellungen auf die Vorgaben zurücksetzen?\nDas gespeicherte Passwort und die Punktdateien bleiben erhalten.");
                 ui.horizontal(|ui| {
                     if ui.button("Zurücksetzen").clicked() {
@@ -1157,8 +1227,7 @@ impl App {
             }
         }
         if self.confirm_close {
-            egui::Window::new("Beenden")
-                .collapsible(false)
+            dialog(ctx, self.work_area, "Beenden")
                 .show(ctx, |ui| {
                     ui.label("Eine Messung ist noch nicht gespeichert. Trotzdem beenden?");
                     ui.horizontal(|ui| {
@@ -1231,6 +1300,7 @@ impl eframe::App for App {
             egui::Theme::Light
         });
         ctx.set_zoom_factor(self.settings.scale);
+        self.fit_window(&ctx);
         self.screenshots(&ctx);
         let mut actions = Vec::new();
         self.keys(&ctx, &mut actions);
@@ -1271,6 +1341,19 @@ impl eframe::App for App {
                 }
             };
             egui::Panel::bottom("statusbar").show(ui, |ui| self.status_bar(ui, st));
+            view_config::set_highlight(&ctx, self.wizard.highlight());
+            if self.wizard.active {
+                let inputs = view_wizard::Inputs {
+                    st,
+                    connected,
+                    ntrip_running,
+                    password_set: !self.password.is_empty(),
+                    mountpoints: self.config.mountpoints.len(),
+                };
+                egui::Panel::bottom("wizard").show(ui, |ui| {
+                    self.wizard.show(ui, &mut self.settings, &inputs, &mut actions);
+                });
+            }
             if !matches!(self.tab, Tab::Field | Tab::Map | Tab::Track) {
                 egui::Panel::right("side")
                     .resizable(false)
@@ -1279,7 +1362,7 @@ impl eframe::App for App {
                         view_status::side(ui, st, &self.height);
                     });
             }
-            egui::CentralPanel::default().show(ui, |ui| match self.tab {
+            let central = egui::CentralPanel::default().show(ui, |ui| match self.tab {
                 Tab::Status => view_status::status(ui, st, &self.height),
                 Tab::Field => view_status::field(ui, st, &self.height),
                 Tab::Measure => view_measure::show(
@@ -1319,6 +1402,7 @@ impl eframe::App for App {
                     view_config::help(ui, st, &mut self.settings, &self.updater, &mut actions)
                 }
             });
+            self.work_area = central.response.rect;
         }
         self.dialogs(&ctx);
         for a in actions {

@@ -22,6 +22,7 @@ mod view_status;
 mod view_time;
 mod view_track;
 mod view_update;
+mod view_wizard;
 mod widgets;
 
 use std::path::PathBuf;
