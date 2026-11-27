@@ -1,6 +1,6 @@
 [package]
 name = "gnss-vermessung"
-version = "0.4.0"
+version = "0.5.0"
 authors = ["Johann Gerner"]
 description = "RTK-Vermessung mit simpleRTK2B (ZED-F9P) und SAPOS HEPS"
 repository = "https://github.com/Jgerner01/gnss-vermessung"

@@ -1,3 +1,5 @@
 /target
 /dist
 *.tmp
+# Zugangsdaten, niemals einchecken
+/SAPOS Zugangsdataen und Mountpoint.pdf
